@@ -1,0 +1,5 @@
+numpy>=2.1
+opencv-python-headless>=4.10
+scikit-image>=0.24
+scikit-learn>=1.5
+joblib>=1.4

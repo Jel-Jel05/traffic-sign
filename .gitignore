@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+pred_*.csv
+predictions.csv
+.DS_Store
+# model.joblib is intentionally NOT ignored: the autograder needs it committed
