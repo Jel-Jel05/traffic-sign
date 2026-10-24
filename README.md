@@ -1,6 +1,6 @@
 # Traffic Sign Recognition (classical IP + classical ML)
 
-Pipeline: `preprocess (A) -> segment (De B) -> features (B + C) -> classifier (D)`
+Pipeline: `preprocess (A) -> segment (B) -> features (B + C) -> classifier (D)`
 
 ## Ownership (one branch each: feat/preprocess, feat/shape, feat/content, feat/model)
 | Member | Files | Contract |
