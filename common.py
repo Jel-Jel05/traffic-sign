@@ -22,6 +22,11 @@ def list_pngs(folder):
     """Only files ending in .png, sorted for determinism."""
     return sorted(f for f in os.listdir(folder) if f.endswith(".png"))
 
+def group_of(name):
+    """Which PHYSICAL sign a file belongs to"""
+    stem = os.path.basename(name)[:-len(".png")]
+    return "_".join(stem.split("_")[:2])  # "00000_00001"
+
 def load_image(path):
     """Read an image as BGR uint8. Returns None if unreadable."""
     return cv2.imread(path, cv2.IMREAD_COLOR)
