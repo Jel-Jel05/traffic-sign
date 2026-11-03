@@ -26,10 +26,6 @@ def load_image(path):
     """Read an image as BGR uint8. Returns None if unreadable."""
     return cv2.imread(path, cv2.IMREAD_COLOR)
 
-def load_image(path):
-    """Read an image as BGR uint8. Returns None if unreadable."""
-    return cv2.imread(path, cv2.IMREAD_COLOR)
-
 def load_labeled_dataset(root):
     """Return (file_names, paths, labels) from the training data."""
     names, paths, labels = [], [], []
