@@ -4,11 +4,13 @@ import numpy as np
 
 from traffic_sign.feature_extraction.config import CROP_SIZE, DEFAULT_CONFIG, FeatureConfig
 from traffic_sign.feature_extraction.implementations.histogram import hist_features
+from traffic_sign.feature_extraction.implementations.hog import hog_features
 
 # name -> function(crop, cfg) -> 1D float32 array.
 # The name must match the field name on FeatureConfig ("hog" -> config.hog).
 EXTRACTORS: dict[str, Callable[[np.ndarray, Any], np.ndarray]] = {
     "hist": hist_features,
+    "hog": hog_features,
 }
 
 

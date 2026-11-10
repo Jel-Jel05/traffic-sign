@@ -15,9 +15,17 @@ class HistConfig:
 
 
 @dataclass(frozen=True)
+class HoGConfig:
+    orientations: int = 9
+    pixels_per_cell: tuple[int, int] = (8, 8)
+    cells_per_block: tuple[int, int] = (2, 2)
+
+
+@dataclass(frozen=True)
 class FeatureConfig:
-    enabled: tuple[str, ...] = ("hist",)    # order = concatenation order
+    enabled: tuple[str, ...] = ("hist", "hog")    # order = concatenation order
     hist: HistConfig = field(default_factory=HistConfig)
+    hog: HoGConfig = field(default_factory=HoGConfig)
 
     def to_dict(self) -> dict:
         return asdict(self)
