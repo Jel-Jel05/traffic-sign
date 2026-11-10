@@ -8,7 +8,7 @@ import csv
 import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix, f1_score
 
-from common import CLASS_NAMES
+from traffic_sign.common import CLASS_NAMES
 
 
 def report(y_true, y_pred, title=""):

@@ -1,8 +1,9 @@
 from dataclasses import asdict, dataclass, field
+from traffic_sign.common import IMG_SIZE
 import hashlib
 import json
 
-CROP_SIZE: tuple[int, int] = (64, 64)   # (H, W) produced by segmentation
+CROP_SIZE: tuple[int, int] = (IMG_SIZE, IMG_SIZE)   # (H, W) produced by segmentation
 # Crops are uint8, shape (H, W, 3), BGR (OpenCV order). Keep this stated here once.
 
 
