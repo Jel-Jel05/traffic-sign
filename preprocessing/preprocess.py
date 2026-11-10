@@ -9,7 +9,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from common import IMG_SIZE
+from traffic_sign.common import IMG_SIZE
 
 
 @lru_cache(maxsize=1)

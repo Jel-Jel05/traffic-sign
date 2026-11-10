@@ -2,8 +2,8 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from config import CROP_SIZE, DEFAULT_CONFIG, FeatureConfig
-from implementations.histogram import hist_features
+from traffic_sign.feature_extraction.config import CROP_SIZE, DEFAULT_CONFIG, FeatureConfig
+from traffic_sign.feature_extraction.implementations.histogram import hist_features
 
 # name -> function(crop, cfg) -> 1D float32 array.
 # The name must match the field name on FeatureConfig ("hog" -> config.hog).
