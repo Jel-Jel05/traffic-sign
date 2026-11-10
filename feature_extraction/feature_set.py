@@ -30,7 +30,7 @@ class FeatureSet:
         """Length of the full feature vector."""
         return self._length
 
-    def transform(self, crop: np.ndarray) -> np.ndarray:
+    def extract_features(self, crop: np.ndarray) -> np.ndarray:
         """One crop -> 1D float32 vector of features."""
         self._check_crop(crop)
         parts = [
@@ -39,11 +39,11 @@ class FeatureSet:
         ]
         return np.concatenate(parts).astype(np.float32)
 
-    def transform_batch(self, crops: Sequence[np.ndarray]) -> np.ndarray:
+    def extract_features_batch(self, crops: Sequence[np.ndarray]) -> np.ndarray:
         """N crops -> (N, len(self)) float32 matrix of features."""
         if len(crops) == 0:
             return np.empty((0, len(self)), dtype=np.float32)
-        return np.stack([self.transform(c) for c in crops])
+        return np.stack([self.extract_features(c) for c in crops])
 
     def _measure_groups(self) -> dict[str, slice]:
         """Run each extractor once on a blank crop to find where its group sits in the final feature vector."""
