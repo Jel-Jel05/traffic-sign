@@ -7,4 +7,5 @@ predictions.csv
 .DS_Store
 docs
 preprocessing_comparison_output
+/preprocessing/local_lab/
 # model.joblib is intentionally NOT ignored: the autograder needs it committed
