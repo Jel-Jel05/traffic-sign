@@ -4,6 +4,8 @@ This module turns a segmented traffic-sign crop into a fixed-length numeric feat
 
 All crops are expected to be **uint8, shape `(H, W, 3)`, BGR** (OpenCV channel order), as produced by the segmentation step.
 
+Feature extraction optionally accepts a `mask` (uint8, same spatial shape as the crop). When a mask is provided, **pixel-level extractors** (histogram) count only pixels where the mask is non-zero, and **gradient-based extractors** (HOG) zero out non-mask pixels before computing gradients. Passing `mask=None` (the default) preserves the original full-crop behaviour.
+
 ## Folder structure
 
 ```
@@ -26,7 +28,7 @@ traffic-sign/feature_extraction/
 ### `CROP_SIZE`
 
 ```python
-CROP_SIZE: tuple[int, int] = (64, 64)   # (H, W) produced by segmentation
+CROP_SIZE: tuple[int, int] = (128, 128)   # (H, W) produced by segmentation
 ```
 
 Crops are `uint8`, shape `(H, W, 3)`, BGR. This is the single place where that contract is stated.
@@ -41,14 +43,28 @@ Configuration for the color histogram feature.
 | `bins` | `tuple[int, int, int]` | `(16, 16, 16)` | Number of bins per channel |
 | `norm` | `str` | `"none"` | Normalization: `"l1"`, `"l2"`, or `"none"` |
 
+### `HistConfig`
+
+Configuration for the color histogram extractor. Supports an optional mask; pixels where the mask is zero are excluded from each channel histogram.
+
+### `HoGConfig`
+
+Configuration for the HOG extractor. Supports an optional mask; non-mask pixels are set to 0 before gradients are computed, so boundary gradients carry no sign signal.
+
+### `MaskConfig`
+
+Optional mask configuration. `apply=True` applies the provided mask; `source` can be `"auto"` or an upstream stage id. A `None` mask uses the full crop.
+
 ### `FeatureConfig`
 
 Top-level configuration that selects which feature groups are active and holds their settings.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `tuple[str, ...]` | `("hist",)` | Enabled extractors; the tuple order is the concatenation order in the final vector |
+| `enabled` | `tuple[str, ...]` | `("hist", "hog")` | Enabled extractors; the tuple order is the concatenation order in the final vector |
 | `hist` | `HistConfig` | `HistConfig()` | Settings for the histogram group |
+| `hog` | `HoGConfig` | `HoGConfig()` | Settings for the HOG group |
+| `mask` | `Optional[MaskConfig]` | `None` | Optional mask configuration; `None` preserves full-crop behaviour |
 
 Helpers:
 
@@ -80,12 +96,13 @@ With the defaults, the histogram uses RGB, `16` bins per channel, and no normali
 ### `EXTRACTORS`
 
 ```python
-EXTRACTORS: dict[str, Callable[[np.ndarray, Any], np.ndarray]] = {
+EXTRACTORS: dict[str, Callable[[np.ndarray, Any, np.ndarray | None], np.ndarray]] = {
     "hist": hist_features,
+    "hog": hog_features,
 }
 ```
 
-Each entry maps a **feature name** to a function `extractor(crop, cfg) -> 1D np.ndarray`. A name must match a field on `FeatureConfig` (for example, `"hist"` uses `config.hist`), so adding a group means adding both a registry entry and a config field.
+Each entry maps a **feature name** to a function `extractor(crop, cfg, mask=None) -> 1D np.ndarray`. A name must match a field on `FeatureConfig` (for example, `"hist"` uses `config.hist`), so adding a group means adding both a registry entry and a config field.
 
 ### `FeatureSet`
 
@@ -95,8 +112,8 @@ Each entry maps a **feature name** to a function `extractor(crop, cfg) -> 1D np.
 |---|---|
 | `__init__(config)` | Raises `ValueError` for unknown feature names or names without a matching `FeatureConfig` field. Measures group slices on a blank crop. |
 | `__len__()` | Length of the full concatenated feature vector. |
-| `transform(crop)` | Validates the crop, runs every enabled extractor in `config.enabled` order, concatenates, and returns a 1D `float32` vector. |
-| `transform_batch(crops)` | Runs `transform` over a sequence and returns an `(N, len(self))` `float32` matrix. Returns an empty `(0, len(self))` array for no crops. |
+| `extract_features(crop, mask=None)` | Validates the crop, runs every enabled extractor in `config.enabled` order, concatenates, and returns a 1D `float32` vector. If `mask` is provided, only non-zero mask pixels are used. |
+| `extract_features_batch(crops)` | Runs `extract_features` over a sequence and returns an `(N, len(self))` `float32` matrix. Returns an empty `(0, len(self))` array for no crops. |
 | `feature_groups` | `dict[str, slice]` mapping each enabled feature name to its slice in the final vector, useful for inspection or ablations. |
 
 Crop validation (`_check_crop`) rejects anything that is not `uint8` with shape `(H, W, 3)` and raises `ValueError`.
@@ -114,8 +131,9 @@ feature_set = FeatureSet(DEFAULT_CONFIG)
 print(len(feature_set))              # 48 with defaults
 print(feature_set.feature_groups)    # {'hist': slice(0, 48, None)}
 
-vec = feature_set.transform(crop_bgr)          # (48,) float32
-batch = feature_set.transform_batch(crops)     # (N, 48) float32
+vec = feature_set.extract_features(crop_bgr)          # (48,) float32
+vec_masked = feature_set.extract_features(crop_bgr, mask=seg.G)  # float32
+batch = feature_set.extract_features_batch(crops)     # (N, 48) float32
 ```
 
 
