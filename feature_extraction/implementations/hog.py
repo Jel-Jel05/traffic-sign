@@ -4,17 +4,29 @@ from skimage.feature import hog
 from traffic_sign.feature_extraction.config import HoGConfig
 
 
-def hog_features(crop: np.ndarray, cfg: HoGConfig, visualise=False) -> np.ndarray:
+def hog_features(crop: np.ndarray, cfg: HoGConfig, visualise=False, mask: np.ndarray | None = None) -> np.ndarray:
     """Compute a Histogram of Oriented Gradients (HOG) feature vector for a single crop.
 
     Args:
         crop: uint8 (H, W, 3) BGR image.
         cfg: HOG configuration.
+        mask: optional uint8 (H, W) binary mask. Pixels where the mask is non-zero are kept;
+              all others are set to 0 before computing gradients and HOG. If None, the
+              full crop is used.
     Returns:
         1D float32 vector of HOG features.
     """
     size = crop.shape[0]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.shape != crop.shape[:2]:
+            raise ValueError(
+                f"Mask shape {mask.shape} does not match crop shape {crop.shape[:2]}."
+            )
+        include = mask != 0
+        # Zero out the non-sign background so gradients outside the mask carry no signal.
+        gray = np.where(include, gray, 0).astype(np.uint8)
     hog_feats = hog(
         gray,
         orientations=cfg.orientations,
@@ -26,12 +38,15 @@ def hog_features(crop: np.ndarray, cfg: HoGConfig, visualise=False) -> np.ndarra
     )
     return hog_feats
 
-def hog_features_with_visualization(crop: np.ndarray, cfg: HoGConfig) -> tuple[np.ndarray, np.ndarray]:
+def hog_features_with_visualization(crop: np.ndarray, cfg: HoGConfig, mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Compute a Histogram of Oriented Gradients (HOG) feature vector for a single crop and return the visualization.
 
     Args:
         crop: uint8 (H, W, 3) BGR image.
         cfg: HOG configuration.
+        mask: optional uint8 (H, W) binary mask. Pixels where the mask is non-zero are kept;
+              all others are set to 0 before computing gradients and HOG. If None, the
+              full crop is used.
     Returns:
         A tuple containing:
         - 1D float32 vector of HOG features.
@@ -39,6 +54,14 @@ def hog_features_with_visualization(crop: np.ndarray, cfg: HoGConfig) -> tuple[n
     """
     size = crop.shape[0]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.shape != crop.shape[:2]:
+            raise ValueError(
+                f"Mask shape {mask.shape} does not match crop shape {crop.shape[:2]}."
+            )
+        include = mask != 0
+        gray = np.where(include, gray, 0).astype(np.uint8)
     hog_feats, visualise_pixels = hog(
         gray,
         orientations=cfg.orientations,
