@@ -6,9 +6,9 @@ from traffic_sign.feature_extraction.config import CROP_SIZE, DEFAULT_CONFIG, Fe
 from traffic_sign.feature_extraction.implementations.histogram import hist_features
 from traffic_sign.feature_extraction.implementations.hog import hog_features
 
-# name -> function(crop, cfg) -> 1D float32 array.
+# name -> function(crop, cfg, mask=None) -> 1D float32 array.
 # The name must match the field name on FeatureConfig ("hog" -> config.hog).
-EXTRACTORS: dict[str, Callable[[np.ndarray, Any], np.ndarray]] = {
+EXTRACTORS: dict[str, Callable[[np.ndarray, Any, np.ndarray | None], np.ndarray]] = {
     "hist": hist_features,
     "hog": hog_features,
 }
@@ -30,11 +30,20 @@ class FeatureSet:
         """Length of the full feature vector."""
         return self._length
 
-    def extract_features(self, crop: np.ndarray) -> np.ndarray:
-        """One crop -> 1D float32 vector of features."""
+    def extract_features(self, crop: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+        """One crop -> 1D float32 vector of features.
+        
+        Args:
+            crop: uint8 (H, W, 3) BGR image crop.
+            mask: optional uint8 (H, W) binary mask where non-zero values indicate
+                  which pixels to include in feature extraction. If None, all pixels are used.
+        
+        Returns:
+            1D float32 vector of concatenated features from all enabled families.
+        """
         self._check_crop(crop)
         parts = [
-            EXTRACTORS[name](crop, getattr(self.config, name))
+            EXTRACTORS[name](crop, getattr(self.config, name), mask=mask)
             for name in self.config.enabled
         ]
         return np.concatenate(parts).astype(np.float32)
@@ -51,7 +60,7 @@ class FeatureSet:
         feature_groups: dict[str, slice] = {}
         start = 0
         for name in self.config.enabled:
-            n = EXTRACTORS[name](blank, getattr(self.config, name)).shape[0]
+            n = EXTRACTORS[name](blank, getattr(self.config, name), mask=None).shape[0]
             feature_groups[name] = slice(start, start + n)
             start += n
         return feature_groups
