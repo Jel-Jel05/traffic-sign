@@ -24,20 +24,58 @@ def _clahe():
     return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
 
 
-# Explain: Guard against empty, wrong-dtype, grayscale, or invalid-size inputs
-# before any OpenCV transform runs so failures give a clear error message.
-def validate_image(img_bgr, size=IMG_SIZE):
-    """Validate that `img_bgr` is a non-empty HxWx3 uint8 array and `size` > 0."""
+# Explain: Single validation gate reused across the pipeline. Ensures `img` is a
+# non-empty 2D or 3D numeric numpy array (not bool) and `size` is positive.
+def validate_image(img, size=IMG_SIZE):
+    """Validate that `img` is a non-empty 2D/3D numeric array and `size` > 0."""
     if (
-        not isinstance(img_bgr, np.ndarray)
-        or img_bgr.dtype != np.uint8
-        or img_bgr.ndim != 3
-        or img_bgr.shape[2] != 3
-        or img_bgr.size == 0
+        not isinstance(img, np.ndarray)
+        or img.size == 0
+        or img.ndim not in (2, 3)
+        or np.issubdtype(img.dtype, np.bool_)
     ):
-        raise ValueError("Expected a nonempty HxWx3 BGR uint8 image.")
+        raise ValueError("Expected a nonempty 2D or 3D numeric numpy image array.")
     if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size <= 0:
         raise ValueError("size must be a positive integer.")
+
+
+# Explain: Safely converts unexpected image shapes or dtypes (grayscale 2D/1-ch,
+# 4-channel BGRA/RGBA alpha, float [0..1] or [0..255], uint16/signed ints, or
+# RGB channel order when input_format="rgb") into an HxWx3 BGR uint8 array.
+# Note: NumPy RGB vs. BGR cannot be auto-detected, so pass input_format="rgb"
+# if the input came from an RGB source such as PIL or matplotlib.
+def to_bgr_uint8(img, input_format="bgr"):
+    """Convert supported image arrays to HxWx3 BGR uint8 without mutating input."""
+    # 1. Validate format and array
+    if not isinstance(input_format, str) or input_format.lower() not in ("bgr", "rgb"):
+        raise ValueError(f"input_format must be 'bgr' or 'rgb', got {input_format!r}.")
+    fmt = input_format.lower()
+    validate_image(img)
+
+    # 2. Convert dtype to uint8
+    if img.dtype == np.uint8:
+        arr = img
+    elif np.issubdtype(img.dtype, np.floating):
+        arr = np.nan_to_num(img.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+        if arr.min() >= 0.0 and arr.max() <= 1.0:
+            arr = arr * 255.0
+        arr = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+    elif img.dtype == np.uint16:
+        arr = (img // 257).astype(np.uint8)
+    elif np.issubdtype(img.dtype, np.integer):
+        arr = np.clip(img, 0, 255).astype(np.uint8)
+    else:
+        raise ValueError(f"Unsupported image dtype: {img.dtype!r}.")
+
+    # 3. Convert channels to 3-channel BGR
+    if arr.ndim == 2 or arr.shape[2] == 1:
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    if arr.shape[2] == 3:
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if fmt == "rgb" else arr
+    if arr.shape[2] == 4:
+        code = cv2.COLOR_RGBA2BGR if fmt == "rgb" else cv2.COLOR_BGRA2BGR
+        return cv2.cvtColor(arr, code)
+    raise ValueError(f"Expected 1, 3, or 4 channels, got {arr.shape[2]}.")
 
 
 # Explain: Detects translucent white glare circles at native resolution using
@@ -95,18 +133,20 @@ def apply_bilateral(img_bgr):
     return cv2.bilateralFilter(img_bgr, d=5, sigmaColor=25, sigmaSpace=2)
 
 
-# Explain: Main entry point for the whole team. Takes any raw BGR uint8 sign
-# crop and runs the full ordered pipeline:
-#   1) validate_image
+# Explain: Main entry point for the whole team. Takes any supported image
+# array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
+# swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
+#   1) validate_image + to_bgr_uint8
 #   2) remove_image_overlays (white circles + black spots at native resolution)
 #   3) resize_image (square 128x128 by default)
 #   4) apply_clahe (local lightness contrast recovery)
 #   5) apply_bilateral (edge-preserving denoising)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
-def preprocess_pipeline(img_bgr, *, size=IMG_SIZE, clean_overlays=True):
-    """Run the complete preprocessing pipeline on a raw BGR uint8 image."""
+def preprocess_pipeline(img_bgr, *, size=IMG_SIZE, clean_overlays=True, input_format="bgr"):
+    """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
-    out = remove_image_overlays(img_bgr) if clean_overlays else img_bgr
+    out = to_bgr_uint8(img_bgr, input_format=input_format)
+    out = remove_image_overlays(out) if clean_overlays else out
     out = resize_image(out, size=size)
     out = apply_clahe(out)
     out = apply_bilateral(out)
@@ -115,6 +155,7 @@ def preprocess_pipeline(img_bgr, *, size=IMG_SIZE, clean_overlays=True):
 
 __all__ = [
     "preprocess_pipeline",
+    "to_bgr_uint8",
     "remove_white_overlays",
     "remove_black_overlays",
     "remove_image_overlays",
