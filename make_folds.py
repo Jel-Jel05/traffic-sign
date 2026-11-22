@@ -3,25 +3,40 @@ Usage: python make_folds.py --data path/to/train_data
 """
 import argparse
 import json
+import os
+from collections import Counter
 
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 
-from common import SEED, load_labeled_dataset
+from common import CLASS_NAMES, SEED, load_labeled_dataset
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--data", required=True, help="path to the labeled training folder")
-ap.add_argument("--val-size", type=float, default=0.2,
-                help="fraction of images kept for validation (0.2 = 20%%)")
-args = ap.parse_args()
+def group_of(name):
+    parts = os.path.basename(name).split("_")
+    return "_".join(parts[:2]) if len(parts) >= 3 else name
 
-names, _, labels = load_labeled_dataset(args.data)
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True, help="path to the labeled training folder")
+    ap.add_argument("--folds", type=int, default=5)
+    args = ap.parse_args()
 
+    names, _, labels = load_labeled_dataset(args.data)
+    groups = [group_of(n) for n in names]
 
-train_names, val_names = train_test_split(
-    names, test_size=args.val_size, stratify=labels, random_state=SEED
-)
+    sgkf = StratifiedGroupKFold(n_splits=args.folds, shuffle=True, random_state=SEED)
+    fold_of = {}
+    for k, (_, va) in enumerate(sgkf.split(names, labels, groups)):
+        for i in va:
+            fold_of[names[i]] = k
 
-with open("folds.json", "w") as f:
-    json.dump({"train": sorted(train_names), "val": sorted(val_names)}, f, indent=1)
+    with open("folds.json", "w") as f:
+        json.dump({"n_folds": args.folds, "seed": SEED, "fold_of": dict(sorted(fold_of.items()))}, f, indent=1)
 
-print(f"train={len(train_names)}  val={len(val_names)}  -> folds.json")
+    # Sanity table: images per class per fold, and no group may appear in two folds.
+    for k in range(args.folds):
+        c = Counter(int(labels[i]) for i, n in enumerate(names) if fold_of[n] == k)
+        print(f"fold {k}: " + "  ".join(f"{CLASS_NAMES[c_]}={c.get(c_, 0)}" for c_ in sorted(CLASS_NAMES)))
+    g2f = {}
+    for n in names:
+        assert g2f.setdefault(group_of(n), fold_of[n]) == fold_of[n], "group split across folds!"
+    print(f"{len(names)} images, {len(set(groups))} groups -> folds.json")
