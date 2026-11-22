@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Traffic Sign Processing Lab</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" role="img">
+            <polygon points="24,4 44,40 4,40" fill="#dc2626"></polygon>
+            <polygon points="24,11 38,36 10,36" fill="#fff"></polygon>
+            <circle cx="24" cy="26" r="4.5" fill="#1d4ed8"></circle>
+            <rect x="22" y="30" width="4" height="4" rx="1" fill="#1d4ed8"></rect>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <strong>Traffic Sign Lab</strong>
+          <span>Processing workbench</span>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav" aria-label="Laboratory pages">
+        <button class="nav-item" type="button" data-page="setup">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20"><path d="M3 5.5h14M3 10h14M3 14.5h14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="6" cy="5.5" r="1.6" fill="currentColor"/><circle cx="13" cy="10" r="1.6" fill="currentColor"/><circle cx="8" cy="14.5" r="1.6" fill="currentColor"/></svg>
+          </span>
+          <span class="nav-label">Setup</span>
+          <span class="nav-badge" id="navSetupBadge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" data-page="design">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20"><rect x="3" y="3" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="12" y="3" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="7.5" y="12" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 8v1.5h9V8M10 9.5V12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </span>
+          <span class="nav-label">Design</span>
+          <span class="nav-badge" id="navDesignBadge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" data-page="run">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20"><path d="M7 4.5 15 10l-8 5.5z" fill="currentColor"/></svg>
+          </span>
+          <span class="nav-label">Run</span>
+          <span class="nav-badge" id="navRunBadge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" data-page="history">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20"><path d="M4 5.5h12M4 10h12M4 14.5h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </span>
+          <span class="nav-label">History</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-block">
+          <span class="eyebrow">Dataset</span>
+          <div class="sidebar-value" id="sidebarDataset">No folder loaded</div>
+        </div>
+        <div class="sidebar-block">
+          <span class="eyebrow">Pipeline</span>
+          <div class="sidebar-value" id="sidebarPipeline">No stages</div>
+        </div>
+        <span class="badge badge-neutral" id="serverBadge">connecting…</span>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">Setup</h1>
+          <p id="pageSubtitle">Choose a dataset folder and the images to process.</p>
+        </div>
+        <div class="topbar-actions" id="pageActions"></div>
+      </header>
+
+      <main class="pages">
+        <section class="page" id="page-setup" aria-label="Setup"></section>
+        <section class="page" id="page-design" aria-label="Pipeline design" hidden></section>
+        <section class="page" id="page-run" aria-label="Run tests" hidden></section>
+        <section class="page" id="page-history" aria-label="History" hidden></section>
+      </main>
+
+      <footer class="app-footer">
+        Local-only experimental tool. Every stage calls the project's actual preprocessing, segmentation and feature extraction implementations.
+      </footer>
+    </div>
+  </div>
+
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <div class="busy-overlay" id="busyOverlay" hidden>
+    <div class="busy-card">
+      <div class="spinner" aria-hidden="true"></div>
+      <strong>Working…</strong>
+      <span id="busyText">Loading.</span>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

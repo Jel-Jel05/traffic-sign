@@ -1,0 +1,7 @@
+# Flask backend for the local Pipeline Lab.
+# The project's own requirements.txt already provides numpy, OpenCV and
+# scikit-image. Install this file if you only need the lab extras.
+Flask>=3.0
+numpy>=2.1
+opencv-python-headless>=4.10
+scikit-image>=0.24

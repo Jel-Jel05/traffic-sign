@@ -5,4 +5,7 @@ data/
 pred_*.csv
 predictions.csv
 .DS_Store
+docs
+preprocessing_comparison_output
+segmentation/notebooks/output/
 # model.joblib is intentionally NOT ignored: the autograder needs it committed
