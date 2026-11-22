@@ -8,8 +8,7 @@ import csv
 import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix, f1_score
 
-from traffic_sign.common import CLASS_NAMES
-
+from common import CLASS_NAMES
 
 def report(y_true, y_pred, title=""):
     """Print weighted F1, the confusion matrix and a per-class report. Returns the F1."""

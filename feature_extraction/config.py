@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field
+from typing import Optional
 from traffic_sign.common import IMG_SIZE
 import hashlib
 import json
