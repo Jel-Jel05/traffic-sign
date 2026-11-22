@@ -56,7 +56,6 @@ def extract(bgr, feature=DEFAULT_FEATURE):
 # ------------ model ------------
 def build_model(kind="svm", pca=None):
     """scaler -> (optional PCA) -> classifier, as ONE sklearn Pipeline.
-
     pca: None, or a float in (0,1) = fraction of variance to keep.
     Fitting everything inside the Pipeline means CV never leaks validation statistics
     into the scaler/PCA.

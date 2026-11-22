@@ -1,1 +1,22 @@
 # Experiment log (feeds the technical report's justification section)
+
+| # | date | commit | feature | model | PCA | model params | mean F1 ± std | pooled F1 | F1 per class 0-4 | Speed-20 recall | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | C=0.01, class_weight=balanced, max_iter=10000 | 0.9623 ± 0.0133 | 0.9627 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | sweep: no PCA |
+| 2 | 2026-11-22 | aaccc0f | hog_hist | linsvc | 0.95 | C=0.01, class_weight=balanced, max_iter=10000 | 0.9626 ± 0.0145 | 0.9630 | 0.67 / 0.95 / 0.98 / 0.99 / 0.98 | 0.54 | sweep: PCA 0.95 |
+| 3 | 2026-11-22 | aaccc0f | hog_hist | svm | - | C=10, class_weight=balanced | 0.9651 ± 0.0153 | 0.9656 | 0.61 / 0.96 / 0.98 / 1.00 / 0.99 | 0.44 | sweep: no PCA |
+| 4 | 2026-11-22 | aaccc0f | hog_hist | svm | 0.95 | C=10, class_weight=balanced | 0.9666 ± 0.0151 | 0.9671 | 0.63 / 0.96 / 0.98 / 1.00 / 0.99 | 0.47 | sweep: PCA 0.95 |
+| 5 | 2026-11-22 | aaccc0f | hog_hist | rf | - | class_weight=balanced_subsample, n_estimators=300 | 0.9570 ± 0.0156 | 0.9575 | 0.61 / 0.95 / 0.97 / 0.99 / 0.98 | 0.44 | sweep: no PCA |
+| 6 | 2026-11-22 | aaccc0f | hog_hist | rf | 0.95 | class_weight=balanced_subsample, n_estimators=300 | 0.9023 ± 0.0244 | 0.9022 | 0.00 / 0.89 / 0.93 / 0.99 / 0.95 | 0.00 | sweep: PCA 0.95 |
+| 7 | 2026-11-22 | aaccc0f | hog_hist | knn | - | weights=distance | 0.9223 ± 0.0300 | 0.9223 | 0.27 / 0.91 / 0.95 / 0.99 / 0.94 | 0.17 | sweep: no PCA |
+| 8 | 2026-11-22 | aaccc0f | hog_hist | knn | 0.95 | weights=distance | 0.9234 ± 0.0292 | 0.9234 | 0.27 / 0.91 / 0.95 / 0.99 / 0.94 | 0.18 | sweep: PCA 0.95 |
+| 9 | 2026-11-22 | aaccc0f | hog_hist | hgb | - | class_weight=balanced | 0.9719 ± 0.0091 | 0.9720 | 0.81 / 0.97 / 0.97 / 0.99 / 0.99 | 0.70 | sweep: no PCA |
+| 10 | 2026-11-22 | aaccc0f | hog_hist | hgb | 0.95 | class_weight=balanced | 0.9354 ± 0.0194 | 0.9356 | 0.32 / 0.92 / 0.96 / 0.99 / 0.97 | 0.19 | sweep: PCA 0.95 |
+| 11 | 2026-11-22 | aaccc0f | hog_hist | lr | - | class_weight=balanced, max_iter=2000 | 0.9721 ± 0.0106 | 0.9723 | 0.78 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | sweep: no PCA |
+| 12 | 2026-11-22 | aaccc0f | hog_hist | lr | 0.95 | class_weight=balanced, max_iter=2000 | 0.9711 ± 0.0118 | 0.9713 | 0.77 / 0.96 / 0.98 / 0.99 / 0.99 | 0.68 | sweep: PCA 0.95 |
+| 13 | 2026-11-22 | aaccc0f | hog_hist | lr | - | C=0.1, class_weight=balanced, max_iter=2000 | 0.9718 ± 0.0113 | 0.9720 | 0.77 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | C sweep |
+| 14 | 2026-11-22 | aaccc0f | hog_hist | lr | - | C=10, class_weight=balanced, max_iter=2000 | 0.9720 ± 0.0103 | 0.9721 | 0.78 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | C sweep |
+| 15 | 2026-11-22 | aaccc0f | hog_hist | lr | - | C=100, class_weight=balanced, max_iter=2000 | 0.9720 ± 0.0103 | 0.9721 | 0.78 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | C sweep |
+| 16 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | C=0.1, class_weight=balanced, max_iter=10000 | 0.9619 ± 0.0139 | 0.9622 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | C sweep |
+| 17 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | class_weight=balanced, max_iter=10000 | 0.9619 ± 0.0139 | 0.9622 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | C sweep |
+| 18 | 2026-11-22 | aaccc0f | hog_hist | svm | - | C=100, class_weight=balanced | 0.9651 ± 0.0153 | 0.9656 | 0.61 / 0.96 / 0.98 / 1.00 / 0.99 | 0.44 | C sweep |

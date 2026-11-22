@@ -8,6 +8,7 @@ Usage:
 import argparse
 import json
 import os
+import ast
 
 import joblib
 import numpy as np
@@ -55,7 +56,22 @@ if __name__ == "__main__":
     ap.add_argument("--refresh", action="store_true", help="ignore the feature cache")
     ap.add_argument("--note", default="", help="free text saved in EXPERIMENTS.md")
     ap.add_argument("--no-log", action="store_true", help="do not write EXPERIMENTS.md")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                help="override a classifier parameter, e.g. --set C=5 (repeatable)")
     args = ap.parse_args()
+
+    overrides = {}
+    for item in args.set:
+        k, v = item.split("=", 1)
+        try:
+            v = ast.literal_eval(v)          # 5 -> int, 0.1 -> float, 'l2' -> str
+        except (ValueError, SyntaxError):
+            pass
+        overrides["clf__" + k] = v
+
+    def make_model():
+        """Fresh pipeline with the command-line overrides applied."""
+        return P.build_model(args.model, args.pca).set_params(**overrides)
 
     names, paths, y = load_labeled_dataset(args.data)
     X = get_features(names, paths, args.feature, args.refresh)
@@ -71,7 +87,7 @@ if __name__ == "__main__":
         scores = []
         for k in sorted(set(fold)):
             tr, va = fold != k, fold == k
-            m = P.build_model(args.model, args.pca).fit(X[tr], y[tr])
+            m = make_model().fit(X[tr], y[tr])
             oof[va] = m.predict(X[va])
             scores.append(f1_score(y[va], oof[va], average="weighted"))
             print(f"  fold {k}: weighted F1 = {scores[-1]:.4f}")
@@ -79,10 +95,10 @@ if __name__ == "__main__":
         report(y, oof, f"{args.model} pca={args.pca} {args.feature} (out-of-fold)")
         if not args.no_log:
           log_experiment(args.feature, args.model,
-                         P.build_model(args.model, args.pca), args.pca,
+                         make_model(), args.pca,
                          scores, y, oof, args.note)
     else:
-        model = P.build_model(args.model, args.pca).fit(X, y)
+        model = make_model().fit(X, y)
         out = os.path.join(HERE, "model.joblib")
         joblib.dump({"model": model, "feature": args.feature,
                      "sklearn": sklearn.__version__, "classes": sorted(CLASS_NAMES)},
