@@ -4,3 +4,80 @@ Usage:
   python train.py --data DIR --final        # fit on ALL data, save model.joblib (commit it!)
   python train.py --data DIR --augment 2    # add 2 augmented copies per train image
 """
+
+import argparse
+import json
+import os
+
+import joblib
+import numpy as np
+import sklearn
+from sklearn.metrics import f1_score
+
+import pipeline as P
+from common import CLASS_NAMES, load_image, load_labeled_dataset
+from evaluate import report
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def get_features(names, paths, feature, refresh):
+    """Feature extraction is the slow part, so cache it in .cache/<feature>.npz.
+    The cache is used only if the file-name list is identical."""
+    cache = os.path.join(HERE, ".cache", f"{feature}.npz")
+    if not refresh and os.path.isfile(cache):
+        z = np.load(cache)
+        if z["names"].tolist() == list(names):
+            return z["X"]
+    X = []
+    for i, p in enumerate(paths):
+        img = load_image(p)
+        if img is None:
+            raise IOError(f"unreadable training image: {p}")
+        X.append(P.extract(img, feature))
+        if (i + 1) % 500 == 0:
+            print(f"  features {i + 1}/{len(paths)}")
+    X = np.stack(X)
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    np.savez(cache, X=X, names=np.array(names))
+    return X
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True)
+    ap.add_argument("--feature", default=P.DEFAULT_FEATURE, choices=list(P.FEATURES))
+    ap.add_argument("--model", default="svm",
+                    choices=["linsvc", "svm", "rf", "knn", "hgb", "lr"])
+    ap.add_argument("--pca", type=float, default=None, help="variance to keep, e.g. 0.95")
+    ap.add_argument("--final", action="store_true")
+    ap.add_argument("--refresh", action="store_true", help="ignore the feature cache")
+    args = ap.parse_args()
+
+    names, paths, y = load_labeled_dataset(args.data)
+    X = get_features(names, paths, args.feature, args.refresh)
+    print(f"X = {X.shape}, model={args.model}, pca={args.pca}, feature={args.feature}")
+
+    if not args.final:
+        fold_of = json.load(open(os.path.join(HERE, "folds.json")))["fold_of"]
+        try:
+            fold = np.array([fold_of[n] for n in names])
+        except KeyError as e:
+            raise SystemExit(f"{e} not in folds.json - re-run make_folds.py")
+        oof = np.empty_like(y)                    # out-of-fold prediction for every image
+        scores = []
+        for k in sorted(set(fold)):
+            tr, va = fold != k, fold == k
+            m = P.build_model(args.model, args.pca).fit(X[tr], y[tr])
+            oof[va] = m.predict(X[va])
+            scores.append(f1_score(y[va], oof[va], average="weighted"))
+            print(f"  fold {k}: weighted F1 = {scores[-1]:.4f}")
+        print(f"mean {np.mean(scores):.4f} +- {np.std(scores):.4f}")
+        report(y, oof, f"{args.model} pca={args.pca} {args.feature} (out-of-fold)")
+    else:
+        model = P.build_model(args.model, args.pca).fit(X, y)
+        out = os.path.join(HERE, "model.joblib")
+        joblib.dump({"model": model, "feature": args.feature,
+                     "sklearn": sklearn.__version__, "classes": sorted(CLASS_NAMES)},
+                    out, compress=3)
+        print(f"saved {out} ({os.path.getsize(out) / 1e6:.1f} MB)")
