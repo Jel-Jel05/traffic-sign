@@ -44,8 +44,8 @@ def hog_hist(bgr):
     return _feature_set().extract_features(img)
 
 
-FEATURES = {"dummy": dummy_features, "team_hog_hist": hog_hist}
-DEFAULT_FEATURE = "team_hog_hist"
+FEATURES = {"dummy": dummy_features, "hog_hist": hog_hist}
+DEFAULT_FEATURE = "hog_hist"
 
 
 def extract(bgr, feature=DEFAULT_FEATURE):

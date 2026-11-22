@@ -14,6 +14,7 @@ import numpy as np
 import sklearn
 from sklearn.metrics import f1_score
 
+from experiment_log import log_experiment
 import pipeline as P
 from common import CLASS_NAMES, load_image, load_labeled_dataset
 from evaluate import report
@@ -52,6 +53,8 @@ if __name__ == "__main__":
     ap.add_argument("--pca", type=float, default=None, help="variance to keep, e.g. 0.95")
     ap.add_argument("--final", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="ignore the feature cache")
+    ap.add_argument("--note", default="", help="free text saved in EXPERIMENTS.md")
+    ap.add_argument("--no-log", action="store_true", help="do not write EXPERIMENTS.md")
     args = ap.parse_args()
 
     names, paths, y = load_labeled_dataset(args.data)
@@ -74,6 +77,10 @@ if __name__ == "__main__":
             print(f"  fold {k}: weighted F1 = {scores[-1]:.4f}")
         print(f"mean {np.mean(scores):.4f} +- {np.std(scores):.4f}")
         report(y, oof, f"{args.model} pca={args.pca} {args.feature} (out-of-fold)")
+        if not args.no_log:
+          log_experiment(args.feature, args.model,
+                         P.build_model(args.model, args.pca), args.pca,
+                         scores, y, oof, args.note)
     else:
         model = P.build_model(args.model, args.pca).fit(X, y)
         out = os.path.join(HERE, "model.joblib")
@@ -81,3 +88,4 @@ if __name__ == "__main__":
                      "sklearn": sklearn.__version__, "classes": sorted(CLASS_NAMES)},
                     out, compress=3)
         print(f"saved {out} ({os.path.getsize(out) / 1e6:.1f} MB)")
+  
