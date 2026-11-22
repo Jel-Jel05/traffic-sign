@@ -10,7 +10,7 @@ from sklearn.metrics import f1_score, recall_score
 from common import CLASS_NAMES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOG = os.path.join(HERE, "EXPERIMENTS.md")
+LOG = os.path.join(HERE, "reports", "EXPERIMENTS.md")
 COLS = ["#", "date", "commit", "feature", "model", "PCA", "model params",
         "mean F1 ± std", "pooled F1", "F1 per class 0-4", "Speed-20 recall", "note"]
 HEADER = "| " + " | ".join(COLS) + " |\n|" + "---|" * len(COLS) + "\n"

@@ -99,7 +99,9 @@ if __name__ == "__main__":
                          scores, y, oof, args.note)
     else:
         model = make_model().fit(X, y)
-        out = os.path.join(HERE, "model.joblib")
+        out_dir = os.path.join(HERE, "models")
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "model.joblib")
         joblib.dump({"model": model, "feature": args.feature,
                      "sklearn": sklearn.__version__, "classes": sorted(CLASS_NAMES)},
                     out, compress=3)
