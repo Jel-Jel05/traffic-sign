@@ -4,6 +4,7 @@ Input/output are BGR uint8. The default only resizes to the shared IMG_SIZE.
 See preprocessing.ipynb for measured choices methods are alternatives, not a stack.
 """
 
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import combinations
 
@@ -11,6 +12,95 @@ import cv2
 import numpy as np
 
 from traffic_sign.common import IMG_SIZE
+
+
+@dataclass(frozen=True)
+class WhiteCircleConfig:
+    """Tunable parameters for translucent white glare circle removal."""
+
+    # --- Restoration strength (controls how aggressively detected circles are inverted) ---
+    max_inverse_gain: float = 10.0  # Max brightening/contrast multiplier (1 / T)
+    full_removal_fraction_span: float = 0.60  # Lower = hits 100% weight on weaker matches
+    max_underflow_risk: float = 0.08  # Allowed fraction of dark pixels before damping
+    underflow_floor: float = -10.0  # Negative pixel floor counted as underflow risk
+    damping_step: float = 0.8  # Backoff multiplier per damping iteration (0..1]
+    min_veil_floor: float = 75.0  # Min background brightness to remove shared white haze
+    max_veil_floor: float = 220.0  # Max background brightness to remove shared white haze
+
+    # --- Detection sensitivity (controls which circles are detected) ---
+    min_certainty: float = 0.55  # Min certainty score [0..1] to accept a circle
+    min_group_peak_fraction: float = 0.55  # Min boundary support fraction in a group
+    max_white_opacity: float = 0.85  # Max translucent white alpha (0..1)
+    min_boundary_fraction: float = 0.24  # Min consistent edge pixels around the ring
+    max_channel_spread: float = 0.10  # Max B/G/R alpha mismatch across a ring edge
+    min_arc_coverage_deg: float = 40.0  # Min angular span (degrees) for circle fit
+    max_arc_fit_error: float = 0.5  # Max median pixel fit error for circle arcs
+    require_concentric_pair: bool = True  # Require 2+ concentric circles (protects white signs)
+
+    def __post_init__(self):
+        if self.max_inverse_gain <= 0:
+            raise ValueError("max_inverse_gain must be > 0.")
+        if self.full_removal_fraction_span <= 0:
+            raise ValueError("full_removal_fraction_span must be > 0.")
+        if self.max_underflow_risk < 0:
+            raise ValueError("max_underflow_risk must be >= 0.")
+        if not (0 < self.damping_step <= 1):
+            raise ValueError("damping_step must be in (0, 1].")
+        if not (0 < self.max_white_opacity < 1):
+            raise ValueError("max_white_opacity must be in (0, 1).")
+
+
+@dataclass(frozen=True)
+class BlackSpotConfig:
+    """Tunable parameters for semi-transparent dark/black overlay removal."""
+
+    # --- Restoration strength (controls how aggressively detected spots are lifted) ---
+    full_removal_confidence: float = 0.85  # Confidence needed for 100% reversal (lower = stronger)
+    max_brightening_gain: float = 10.0  # Max inverse transmission gain (1 / T)
+    restored_min_pixel: float = -10.0  # Lower bound on restored pixels before skipping
+    restored_max_pixel: float = 265.0  # Upper bound on restored pixels before skipping
+    mask_extension_error: float = 8.0  # Max pixel error when growing mask along edges
+    mask_extension_margin: float = 3.0  # Required margin vs. unmodified exterior palette
+
+    # --- Detection sensitivity (controls which dark spots are detected) ---
+    min_interior_confidence: float = 0.55  # Min confidence for spots inside the image
+    min_border_confidence: float = 0.75  # Min confidence for spots touching image edges
+    min_darker_ratio: float = 0.42  # Min fraction of boundary pixels darker inside
+    min_boundary_fraction: float = 0.27  # Min fraction of boundary matching the dark layer
+    min_fit_support_fraction: float = 0.25  # Min initial guess support across boundary
+    min_transmission: float = 0.07  # Lowest accepted transmission T (0 < T < 0.86)
+    min_spot_area_fraction: float = 0.008  # Min candidate spot area relative to image size
+    min_colored_boundary_pairs: int = 6  # Min colored edge pixels (protects black digits on white)
+    min_colored_boundary_ratio: float = 0.10  # Min share of colored edge pixels in fit
+
+    def __post_init__(self):
+        if self.full_removal_confidence <= 0:
+            raise ValueError("full_removal_confidence must be > 0.")
+        if self.max_brightening_gain <= 0:
+            raise ValueError("max_brightening_gain must be > 0.")
+        if not (0 < self.min_transmission < 0.86):
+            raise ValueError("min_transmission must be in (0, 0.86).")
+        if self.min_spot_area_fraction <= 0:
+            raise ValueError("min_spot_area_fraction must be > 0.")
+
+
+DEFAULT_WHITE_CIRCLE_CONFIG = WhiteCircleConfig()
+DEFAULT_BLACK_SPOT_CONFIG = BlackSpotConfig()
+
+
+def _resolve_config(config, default, overrides):
+    """Merge an optional config dataclass or dict with keyword overrides."""
+    if config is None:
+        cfg = default
+    elif isinstance(config, type(default)):
+        cfg = config
+    elif isinstance(config, dict):
+        cfg = replace(default, **config)
+    else:
+        raise ValueError(
+            f"Expected {type(default).__name__}, dict, or None, got {type(config).__name__}."
+        )
+    return replace(cfg, **overrides) if overrides else cfg
 
 
 @lru_cache(maxsize=1)
@@ -99,7 +189,7 @@ def _circle_thresholds(level):
     return [round((a + b) / 2) for a, b in zip(selected, selected[1:]) if b - a >= 3]
 
 
-def _white_boundary_blend(observed, cx, cy, radius):
+def _white_boundary_blend(observed, cx, cy, radius, config=DEFAULT_WHITE_CIRCLE_CONFIG):
     """Estimate white opacity from matching colors just across a circular edge."""
     height, width = observed.shape[:2]
     angles = np.linspace(0, 2 * np.pi, 480, endpoint=False)
@@ -124,24 +214,26 @@ def _white_boundary_blend(observed, cx, cy, radius):
     ratio = (inner - outer) / (255 - outer)
     alpha = np.median(ratio, axis=1)
     consistent = (
-        (alpha >= 15 / 255) & (alpha < 0.85)
-        & (np.ptp(ratio, axis=1) < 0.10) & ((inner - outer).min(axis=1) >= 1)
+        (alpha >= 15 / 255) & (alpha < config.max_white_opacity)
+        & (np.ptp(ratio, axis=1) < config.max_channel_spread)
+        & ((inner - outer).min(axis=1) >= 1)
     )
     if consistent.sum() < 8:
         return None
-    histogram, bins = np.histogram(alpha[consistent], bins=np.arange(0, 0.901, 0.025))
+    bin_top = max(0.901, config.max_white_opacity + 0.051)
+    histogram, bins = np.histogram(alpha[consistent], bins=np.arange(0, bin_top, 0.025))
     index = int(np.argmax(histogram))
     mode = (bins[index] + bins[index + 1]) / 2
     cluster = consistent & (np.abs(alpha - mode) < 0.04)
     support = int(cluster.sum())
     fraction = support / len(alpha)
-    if support < 10 or fraction < 0.24:
+    if support < 10 or fraction < config.min_boundary_fraction:
         return None
     midpoints = (pairs[cluster, :2] + pairs[cluster, 2:]) / 2
     return float(np.median(alpha[cluster])), fraction, support, midpoints
 
 
-def _detect_white_layers(observed):
+def _detect_white_layers(observed, config=DEFAULT_WHITE_CIRCLE_CONFIG):
     """Find repeated circular edges with consistent white blending."""
     height, width = observed.shape[:2]
     side = min(height, width)
@@ -177,10 +269,11 @@ def _detect_white_layers(observed):
                     continue
                 cx, cy, radius, error, coverage = fit
                 if not (max(3, side * 0.06) <= radius <= side * 1.7
-                        and coverage >= 40 and error <= 0.5
+                        and coverage >= config.min_arc_coverage_deg
+                        and error <= config.max_arc_fit_error
                         and -width <= cx <= 2 * width and -height <= cy <= 2 * height):
                     continue
-                blend = _white_boundary_blend(observed, cx, cy, radius)
+                blend = _white_boundary_blend(observed, cx, cy, radius, config=config)
                 if blend is None:
                     continue
                 alpha, fraction, support, support_xy = blend
@@ -207,8 +300,9 @@ def _detect_white_layers(observed):
             group.append(row)
 
     accepted = []
+    min_group_size = 2 if config.require_concentric_pair else 1
     for group in groups:
-        if len(group) < 2 or max(row['fraction'] for row in group) <= 0.55:
+        if len(group) < min_group_size or max(row['fraction'] for row in group) <= config.min_group_peak_fraction:
             continue
         cx = np.median([row['cx'] for row in group])
         cy = np.median([row['cy'] for row in group])
@@ -219,7 +313,9 @@ def _detect_white_layers(observed):
                 for y in range(round(cy) - 1, round(cy) + 2):
                     for radius in range(max(3, round(row['radius']) - 1), round(row['radius']) + 2):
                         # Contours trace the inside edge of rasterized discs.
-                        blend = _white_boundary_blend(observed, x, y, max(0.5, radius - 0.35))
+                        blend = _white_boundary_blend(
+                            observed, x, y, max(0.5, radius - 0.35), config=config,
+                        )
                         if blend and blend[2] * (0.5 + blend[1]) > best_score:
                             best_score = blend[2] * (0.5 + blend[1])
                             best = dict(row, cx=x, cy=y, radius=radius, alpha=blend[0],
@@ -248,28 +344,32 @@ def _detect_white_layers(observed):
     return layers
 
 
-def remove_white_circles(observed):
+def remove_white_circles(observed, *, config=None, **overrides):
     """Reverse supported white layers in a BGR uint8 image, without resizing.
 
-    Uses the successful adaptive experiment's fixed settings. Repeated circular
-    edges are required; saturated white pixels cannot recover lost detail.
-    The input is never modified.
+    Uses the configurable `WhiteCircleConfig` settings (or keyword overrides).
+    Repeated circular edges are required by default; saturated white pixels
+    cannot recover lost detail. The input is never modified.
     """
+    cfg = _resolve_config(config, DEFAULT_WHITE_CIRCLE_CONFIG, overrides)
     height, width = observed.shape[:2]
     scale = min(1.0, 128 / max(height, width))
     sample = observed if scale == 1 else cv2.resize(
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
-    qualified = [row for row in _detect_white_layers(sample)
-                 if np.clip((row['fraction'] - 0.25) / 0.60, 0, 1) >= 0.55]
-    layers = [row for row in qualified if any(
-        other is not row
-        and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy'])
-        <= max(2, min(sample.shape[:2]) * 0.06)
-        and abs(row['radius'] - other['radius']) > 1.5
-        for other in qualified
-    )]
+    qualified = [row for row in _detect_white_layers(sample, config=cfg)
+                 if np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1) >= cfg.min_certainty]
+    if cfg.require_concentric_pair:
+        layers = [row for row in qualified if any(
+            other is not row
+            and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy'])
+            <= max(2, min(sample.shape[:2]) * 0.06)
+            and abs(row['radius'] - other['radius']) > 1.5
+            for other in qualified
+        )]
+    else:
+        layers = qualified
     if not layers:
         return observed.copy()
 
@@ -279,7 +379,7 @@ def remove_white_circles(observed):
     union = np.zeros((height, width), bool)
     certainties = []
     for row in layers:
-        certainty = float(np.clip((row['fraction'] - 0.25) / 0.60, 0, 1))
+        certainty = float(np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
         mask = np.zeros((height, width), np.uint8)
         cv2.circle(mask, (round(row['cx'] / scale), round(row['cy'] / scale)),
                    round(row['radius'] / scale), 1, -1)
@@ -290,14 +390,15 @@ def remove_white_circles(observed):
         union |= selected
         certainties.append(certainty)
 
-    # A shared white veil is estimated only after repeated circles are supported.
-    if len(layers) >= 2 and (~union).sum() >= max(5, height * width * 0.01):
+    # A shared white veil is estimated only after supported circles are found.
+    min_layers_for_veil = 2 if cfg.require_concentric_pair else 1
+    if len(layers) >= min_layers_for_veil and (~union).sum() >= max(5, height * width * 0.01):
         floor = float(np.percentile(observed.min(axis=2)[~union], 5))
-        if 75 <= floor < 220:
+        if cfg.min_veil_floor <= floor < cfg.max_veil_floor:
             T *= 1 - floor / 255
             confidence[~union] = float(np.mean(certainties))
     # White layers: observed = T * original + 255 * (1 - T).
-    T = np.maximum(T, 0.1)  # Limit inverse gain to 10.
+    T = np.maximum(T, 1.0 / cfg.max_inverse_gain)
     alpha = 1 - T
     selected = alpha > 1e-4
     observed = observed.astype(np.float32)
@@ -305,10 +406,10 @@ def remove_white_circles(observed):
     for _ in range(10):
         T = 1 - alpha * damping
         restored = (observed - 255 * (1 - T[..., None])) / T[..., None]
-        risk = float(np.mean(np.any(restored[selected] < -10, axis=1))) if selected.any() else 0
-        if risk <= 0.08:
+        risk = float(np.mean(np.any(restored[selected] < cfg.underflow_floor, axis=1))) if selected.any() else 0
+        if risk <= cfg.max_underflow_risk:
             break
-        damping *= 0.8
+        damping *= cfg.damping_step
     T = 1 - alpha * damping
     restored = np.clip((observed - 255 * (1 - T[..., None])) / T[..., None], 0, 255)
     weight = confidence * damping
@@ -318,7 +419,7 @@ def remove_white_circles(observed):
     return out
 
 
-def _flat_dark_regions(observed):
+def _flat_dark_regions(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Propose flat polygons while protecting thin sign markings."""
     height, width = observed.shape[:2]
     gray = cv2.cvtColor(observed, cv2.COLOR_BGR2GRAY)
@@ -337,7 +438,8 @@ def _flat_dark_regions(observed):
         count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, connectivity=8)
         for label in range(1, count):
             _, _, box_width, box_height, area = stats[label]
-            if not 0.008 <= area / gray.size <= 0.70 or min(box_width, box_height) < min(height, width) * 0.10:
+            if (not config.min_spot_area_fraction <= area / gray.size <= 0.70
+                    or min(box_width, box_height) < min(height, width) * 0.10):
                 continue
             region = labels == label
             contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -366,7 +468,7 @@ def _flat_dark_regions(observed):
     return regions
 
 
-def _connected_dark_regions(observed):
+def _connected_dark_regions(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Find irregular dark shapes at several brightness levels."""
     gray = cv2.cvtColor(observed, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape
@@ -380,7 +482,7 @@ def _connected_dark_regions(observed):
         )
         for label in sorted(range(1, count), key=lambda label: -stats[label, cv2.CC_STAT_AREA])[:8]:
             _, _, box_width, box_height, area = stats[label]
-            if not (0.008 <= area / gray.size <= 0.55
+            if not (config.min_spot_area_fraction <= area / gray.size <= 0.55
                     and min(box_width, box_height) >= min(height, width) * 0.08):
                 continue
             region = labels == label
@@ -394,7 +496,7 @@ def _connected_dark_regions(observed):
     return regions
 
 
-def _dark_region_candidates(observed):
+def _dark_region_candidates(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Propose flat, connected, and straight-edged dark regions."""
     height, width = observed.shape[:2]
     side = min(height, width)
@@ -419,7 +521,10 @@ def _dark_region_candidates(observed):
                        and abs(offset - prior[1]) < 2 for prior in segments):
                 segments.append((normal, offset, float(length)))
         segments = sorted(segments, key=lambda row: -row[2])[:24]
-    regions = _flat_dark_regions(observed) + _connected_dark_regions(observed)
+    regions = (
+        _flat_dark_regions(observed, config=config)
+        + _connected_dark_regions(observed, config=config)
+    )
     seen = set()
     edge_support = cv2.dilate(edges, np.ones((3, 3), np.uint8)) > 0
     for triple in combinations(segments, 3):
@@ -447,7 +552,8 @@ def _dark_region_candidates(observed):
             continue
         area = int(mask.sum())
         fingerprint = np.packbits(mask).tobytes()
-        if max(6, height * width * 0.008) <= area <= height * width * 0.65 and fingerprint not in seen:
+        if (max(6, height * width * config.min_spot_area_fraction) <= area <= height * width * 0.65
+                and fingerprint not in seen):
             seen.add(fingerprint)
             regions.append((mask.astype(bool), 'three straight boundaries'))
     return regions
@@ -474,13 +580,13 @@ def _dark_boundary_pairs(observed, mask):
     return np.concatenate(inside), np.concatenate(outside)
 
 
-def _fit_dark_layer(observed, mask):
+def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Fit observed = T * original + offset, where offset = alpha * overlay_color."""
     inner, outer = _dark_boundary_pairs(observed, mask)
     if len(inner) < 12:
         return None
     darker_inside = np.mean(outer - inner, axis=1) > 10
-    if darker_inside.mean() < 0.42:
+    if darker_inside.mean() < config.min_darker_ratio:
         return None
     outer_colors, observed_colors = outer[darker_inside], inner[darker_inside]
     centered_outer = outer_colors - outer_colors.mean(axis=1, keepdims=True)
@@ -489,6 +595,8 @@ def _fit_dark_layer(observed, mask):
     color_transmission = np.sum(centered_outer * centered_inner, axis=1) / np.maximum(energy, 1)
     colored = energy > 150
     guesses = list(np.arange(0.10, 0.86, 0.05))
+    if config.min_transmission < 0.07:
+        guesses = [config.min_transmission] + guesses
     if colored.any():
         histogram, bins = np.histogram(color_transmission[colored], bins=np.arange(0.05, 0.91, 0.025))
         guesses.extend((bins[index] + bins[index + 1]) / 2
@@ -512,21 +620,24 @@ def _fit_dark_layer(observed, mask):
         return None
     support, T, offset, good = best
     # A single flat gray transition cannot identify both transmission and offset.
-    if support < 10 or support / len(inner) < 0.25 or np.std(outer_colors[good]) < 12:
+    if (support < 10 or support / len(inner) < config.min_fit_support_fraction
+            or np.std(outer_colors[good]) < 12):
         return None
     for _ in range(2):
         design = np.column_stack((outer_colors[good].ravel(), np.ones(good.sum() * 3)))
         T, offset = np.linalg.lstsq(design, observed_colors[good].ravel(), rcond=None)[0]
         good = np.max(np.abs(observed_colors - (T * outer_colors + offset)), axis=1) < 7
-    if not (0.07 <= T <= 0.86 and -2 <= offset <= 55
+    if not (config.min_transmission <= T <= 0.86 and -2 <= offset <= 55
             and offset / max(0.01, 1 - T) <= 70):
         return None
     fraction = int(good.sum()) / len(inner)
-    if fraction < 0.27:
+    if fraction < config.min_boundary_fraction:
         return None
     # Gray digits against white can mimic an overlay. Require some supported
     # color variation; the fitted layer can then extend onto neutral material.
-    if np.count_nonzero(good & colored) < max(6, good.sum() * 0.10):
+    if np.count_nonzero(good & colored) < max(
+        config.min_colored_boundary_pairs, good.sum() * config.min_colored_boundary_ratio,
+    ):
         return None
     offset, T = max(0.0, float(offset)), float(T)
     restored = (observed[mask].astype(float) - offset) / T
@@ -539,7 +650,7 @@ def _fit_dark_layer(observed, mask):
     return dict(T=T, alpha=alpha, offset=offset, confidence=confidence)
 
 
-def _extend_dark_region(observed, seed, fit, proposals):
+def _extend_dark_region(observed, seed, fit, proposals, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Follow the same dark layer across colored and white sign material."""
     observed = observed.astype(np.float32)
     best = (seed, fit)
@@ -582,7 +693,10 @@ def _extend_dark_region(observed, seed, fit, proposals):
         dark_error = np.min(np.max(np.abs(inside_colors[:, None] - transformed), axis=2), axis=1)
         neutral_continuation = ((np.ptp(inside_colors, axis=1) < 15)
                                 & (inside_colors.mean(axis=1) > fit['offset'] + 8) & (dark_error < 6))
-        compatible = (dark_error < 8) & ((dark_error + 3 < normal_error) | neutral_continuation)
+        compatible = (
+            (dark_error < config.mask_extension_error)
+            & ((dark_error + config.mask_extension_margin < normal_error) | neutral_continuation)
+        )
         refined = np.zeros(seed.shape, bool)
         refined[proposal] = compatible
         _, labels = cv2.connectedComponents(refined.astype(np.uint8), connectivity=8)
@@ -592,26 +706,28 @@ def _extend_dark_region(observed, seed, fit, proposals):
             # Exclude pixels already explained by unmodified exterior colors.
             best = (refined, fit)
             continue
-        candidate_fit = _fit_dark_layer(observed, refined)
+        candidate_fit = _fit_dark_layer(observed, refined, config=config)
         if (candidate_fit and refined.sum() > best[0].sum() * 1.05
                 and candidate_fit['confidence'] >= fit['confidence'] * 0.8):
             best = (refined, candidate_fit)
     return best
 
 
-def remove_black_spots(observed):
+def remove_black_spots(observed, *, config=None, **overrides):
     """Reverse supported dark overlays in a BGR uint8 image, without resizing.
 
-    Checks connected dark shapes as well as polygons, then fits their opacity.
-    Opaque or ambiguous regions are left alone. The input is never modified.
+    Uses `BlackSpotConfig` settings (or keyword overrides) to check connected
+    dark shapes and polygons, then fits their opacity. Opaque or ambiguous
+    regions are left alone. The input is never modified.
     """
+    cfg = _resolve_config(config, DEFAULT_BLACK_SPOT_CONFIG, overrides)
     height, width = observed.shape[:2]
     scale = min(1.0, 144 / max(height, width))
     sample = observed if scale == 1 else cv2.resize(
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
-    candidates = _dark_region_candidates(sample)
+    candidates = _dark_region_candidates(sample, config=cfg)
     strength = np.zeros(sample.shape[:2], np.float32)
     T = np.ones(sample.shape[:2], np.float32)
     offset = np.zeros(sample.shape[:2], np.float32)
@@ -619,8 +735,8 @@ def remove_black_spots(observed):
     # Separate pieces of one overlay share T and the neutral color offset.
     # Merge them before using exterior colors to refine their masks.
     for region, kind in candidates:
-        fit = _fit_dark_layer(sample, region)
-        if fit is None or 1 / fit['T'] > 10 + 1e-6:
+        fit = _fit_dark_layer(sample, region, config=cfg)
+        if fit is None or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
             continue
         layer = next((layer for layer in layers
                       if abs(layer['fit']['T'] - fit['T']) < 0.035
@@ -633,13 +749,17 @@ def remove_black_spots(observed):
                 layer['fit'], layer['kind'] = fit, kind
     for layer in layers:
         region, fit, kind = layer['region'], layer['fit'], layer['kind']
-        combined_fit = _fit_dark_layer(sample, region)
+        combined_fit = _fit_dark_layer(sample, region, config=cfg)
         if combined_fit and combined_fit['confidence'] > fit['confidence']:
             fit = combined_fit
-        region, fit = _extend_dark_region(sample, region, fit, candidates)
+        region, fit = _extend_dark_region(sample, region, fit, candidates, config=cfg)
         touches_border = region[0].any() or region[-1].any() or region[:, 0].any() or region[:, -1].any()
-        minimum_confidence = 0.75 if kind == 'connected dark shape' and touches_border else 0.55
-        if fit['confidence'] < minimum_confidence or 1 / fit['T'] > 10 + 1e-6:
+        minimum_confidence = (
+            cfg.min_border_confidence
+            if kind == 'connected dark shape' and touches_border
+            else cfg.min_interior_confidence
+        )
+        if fit['confidence'] < minimum_confidence or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
             continue
         accepted = region & (fit['confidence'] > strength)
         strength[accepted] = fit['confidence']
@@ -647,7 +767,7 @@ def remove_black_spots(observed):
         offset[accepted] = fit['offset']
     strength = cv2.resize(strength, (width, height), interpolation=cv2.INTER_NEAREST)
     # Strong evidence permits full reversal; weaker fits retain a partial blend.
-    strength = np.minimum(strength / 0.85, 1.0)
+    strength = np.minimum(strength / cfg.full_removal_confidence, 1.0)
     T = cv2.resize(T, (width, height), interpolation=cv2.INTER_NEAREST)
     offset = cv2.resize(offset, (width, height), interpolation=cv2.INTER_NEAREST)
     out = observed.copy()
@@ -656,7 +776,10 @@ def remove_black_spots(observed):
     # The fitted offset equals alpha * overlay_color.
     restored = (observed - offset[..., None]) / T[..., None]
     # Leave pixels alone when the fitted model implies impossible source colors.
-    possible = np.all((restored >= -10) & (restored <= 265), axis=2)
+    possible = np.all(
+        (restored >= cfg.restored_min_pixel) & (restored <= cfg.restored_max_pixel),
+        axis=2,
+    )
     mask = (strength > 0) & possible
     restored = np.clip(restored, 0, 255)
     out[mask] = np.clip(np.rint(observed[mask] * (1 - strength[mask, None])
@@ -664,9 +787,12 @@ def remove_black_spots(observed):
     return out
 
 
-def remove_overlays(observed):
+def remove_overlays(observed, *, white_config=None, black_config=None):
     """Remove white circles, then black spots, at the original resolution."""
-    return remove_black_spots(remove_white_circles(observed))
+    return remove_black_spots(
+        remove_white_circles(observed, config=white_config),
+        config=black_config,
+    )
 
 
 def preprocess(img_bgr, *, size=IMG_SIZE, method="none"):

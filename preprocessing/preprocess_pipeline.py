@@ -14,7 +14,14 @@ import cv2
 import numpy as np
 
 from traffic_sign.common import IMG_SIZE
-from traffic_sign.preprocessing.preprocess import remove_black_spots, remove_white_circles
+from traffic_sign.preprocessing.preprocess import (
+    BlackSpotConfig,
+    DEFAULT_BLACK_SPOT_CONFIG,
+    DEFAULT_WHITE_CIRCLE_CONFIG,
+    WhiteCircleConfig,
+    remove_black_spots,
+    remove_white_circles,
+)
 
 
 # Reuse one OpenCV CLAHE processor instead of recreating it for every image.
@@ -79,27 +86,28 @@ def to_bgr_uint8(img, input_format="bgr"):
 
 
 # Explain: Detects translucent white glare circles at native resolution using
-# concentric brightness edges and reverses their alpha blend. Clean images and
-# fully clipped pure-white areas are left untouched; input is never mutated.
-def remove_white_overlays(img_bgr):
+# concentric brightness edges and reverses their alpha blend. Pass `config`
+# (WhiteCircleConfig/dict) or keyword overrides (e.g., max_inverse_gain=14.0)
+# to tune strength/sensitivity without modifying hardcoded defaults.
+def remove_white_overlays(img_bgr, *, config=None, **overrides):
     """Remove translucent white circular glare layers at native resolution."""
-    return remove_white_circles(img_bgr)
+    return remove_white_circles(img_bgr, config=config, **overrides)
 
 
 # Explain: Detects semi-transparent dark/black overlay polygons and spots at
 # native resolution, fits their darkening factor, and restores underlying pixels.
-# Fully opaque patches and genuine dark digits/symbols are left untouched.
-def remove_black_overlays(img_bgr):
+# Pass `config` (BlackSpotConfig/dict) or keyword overrides to tune strength.
+def remove_black_overlays(img_bgr, *, config=None, **overrides):
     """Remove semi-transparent dark/black overlay spots at native resolution."""
-    return remove_black_spots(img_bgr)
+    return remove_black_spots(img_bgr, config=config, **overrides)
 
 
 # Explain: Runs white-circle removal then black-spot removal at the original
 # resolution before resizing or contrast enhancement alters overlay boundaries.
-def remove_image_overlays(img_bgr):
+def remove_image_overlays(img_bgr, *, white_config=None, black_config=None):
     """Remove both translucent white circles and dark spots before resize."""
-    without_white = remove_white_overlays(img_bgr)
-    return remove_black_overlays(without_white)
+    without_white = remove_white_overlays(img_bgr, config=white_config)
+    return remove_black_overlays(without_white, config=black_config)
 
 
 # Explain: Scales every sign crop to a square `(size, size)` image. Uses
@@ -137,16 +145,26 @@ def apply_bilateral(img_bgr):
 # array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
 # swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
 #   1) validate_image + to_bgr_uint8
-#   2) remove_image_overlays (white circles + black spots at native resolution)
+#   2) remove_image_overlays (white circles + black spots; optionally pass
+#      `white_config` / `black_config` to tune strength)
 #   3) resize_image (square 128x128 by default)
 #   4) apply_clahe (local lightness contrast recovery)
 #   5) apply_bilateral (edge-preserving denoising)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
-def preprocess_pipeline(img_bgr, *, size=IMG_SIZE, clean_overlays=True, input_format="bgr"):
+def preprocess_pipeline(
+    img_bgr,
+    *,
+    size=IMG_SIZE,
+    clean_overlays=True,
+    input_format="bgr",
+    white_config=None,
+    black_config=None,
+):
     """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
     out = to_bgr_uint8(img_bgr, input_format=input_format)
-    out = remove_image_overlays(out) if clean_overlays else out
+    if clean_overlays:
+        out = remove_image_overlays(out, white_config=white_config, black_config=black_config)
     out = resize_image(out, size=size)
     out = apply_clahe(out)
     out = apply_bilateral(out)
@@ -154,6 +172,10 @@ def preprocess_pipeline(img_bgr, *, size=IMG_SIZE, clean_overlays=True, input_fo
 
 
 __all__ = [
+    "WhiteCircleConfig",
+    "BlackSpotConfig",
+    "DEFAULT_WHITE_CIRCLE_CONFIG",
+    "DEFAULT_BLACK_SPOT_CONFIG",
     "preprocess_pipeline",
     "to_bgr_uint8",
     "remove_white_overlays",
