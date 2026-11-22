@@ -8,4 +8,5 @@ predictions.csv
 docs
 preprocessing_comparison_output
 segmentation/notebooks/output/
+/preprocessing/local_lab/
 # model.joblib is intentionally NOT ignored: the autograder needs it committed
