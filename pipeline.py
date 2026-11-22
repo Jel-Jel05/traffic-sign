@@ -10,11 +10,15 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
+from sklearn.svm import SVC, LinearSVC
+from feature_extraction.config import DEFAULT_CONFIG
+from feature_extraction.feature_set import FeatureSet
+from preprocessing.preprocess import preprocess
 
 from common import IMG_SIZE, SEED
 
 #  ------------ features ------------
-def baseline_features(bgr):
+def dummy_features(bgr):
     """Dummy baseline: 32x32 raw pixels (3072) + HSV colour histogram (48). No segmentation."""
     raw = cv2.resize(bgr, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32).ravel() / 255.0
     hsv = cv2.cvtColor(cv2.resize(bgr, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA),
@@ -26,8 +30,22 @@ def baseline_features(bgr):
     return np.concatenate([raw, *hist]).astype(np.float32)
 
 
-FEATURES = {"baseline": baseline_features}   # later: "hog_hist", "fusion", ...
-DEFAULT_FEATURE = "baseline"
+_FS = None
+def _feature_set():
+    """FeatureSet is built once and reused (it measures group sizes on construction)."""
+    global _FS
+    if _FS is None:
+        _FS = FeatureSet(DEFAULT_CONFIG)   
+    return _FS
+
+def hog_hist(bgr):
+    """current best: preprocess E030 (resize -> CLAHE -> bilateral), then FeatureSet."""
+    img = preprocess(preprocess(bgr, method="clahe"), method="bilateral")
+    return _feature_set().extract_features(img)
+
+
+FEATURES = {"dummy": dummy_features, "team_hog_hist": hog_hist}
+DEFAULT_FEATURE = "team_hog_hist"
 
 
 def extract(bgr, feature=DEFAULT_FEATURE):
@@ -51,6 +69,8 @@ def build_model(kind="svm", pca=None):
         "knn": lambda: KNeighborsClassifier(n_neighbors=5, weights="distance"),
         "hgb": lambda: HistGradientBoostingClassifier(class_weight="balanced", random_state=SEED),
         "lr": lambda: LogisticRegression(max_iter=2000, class_weight="balanced"),
+        "linsvc": lambda: LinearSVC(C=0.01, class_weight="balanced", random_state=SEED,
+                                    dual="auto", max_iter=10000),
     }
     if kind not in clfs:
         raise ValueError(f"unknown model {kind!r}; choose from {list(clfs)}")
