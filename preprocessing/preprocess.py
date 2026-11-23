@@ -412,16 +412,20 @@ def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
         return None
 
     overshoot = float((diff.min(axis=1) < 0).mean())
+    alpha_bgr = np.clip(np.median(ratio[cluster], axis=0), 0.0, cfg.max_white_opacity).astype(np.float32)
     alpha = float(np.median(a[cluster]))
     score = fraction - 1.5 * overshoot + 0.001 * support
-    return score, alpha, fraction, support, overshoot, mask
+    return score, alpha, alpha_bgr, fraction, support, overshoot, mask
 
 
 def _refine_white_layers(observed, layers, scale, cfg, washed_out):
     """Snap coarse circle candidates onto exact native-res cv2.circle boundaries."""
     obs_f = observed.astype(np.float32)
+    height, width = obs_f.shape[:2]
+    max_rad = round(max(height, width) * 1.7)
     min_f = min(cfg.min_boundary_fraction, 0.16)
     max_overshoot = 0.22 if washed_out else 0.14
+    span = 3 if washed_out else 2
     refined = []
 
     for row in layers:
@@ -429,8 +433,8 @@ def _refine_white_layers(observed, layers, scale, cfg, washed_out):
         gy = round(row['cy'] / scale)
         gr = round(row['radius'] / scale)
         best = None
-        for dx in range(-2, 3):
-            for dy in range(-2, 3):
+        for dx in range(-span, span + 1):
+            for dy in range(-span, span + 1):
                 for dr in range(-2, 3):
                     r_try = gr + dr
                     if r_try < 3:
@@ -439,8 +443,8 @@ def _refine_white_layers(observed, layers, scale, cfg, washed_out):
                     if res is not None and (best is None or res[0] > best['score']):
                         best = {
                             'score': res[0], 'cx': gx + dx, 'cy': gy + dy, 'radius': r_try,
-                            'alpha': res[1], 'fraction': res[2], 'support': res[3],
-                            'overshoot': res[4], 'mask': res[5],
+                            'alpha': res[1], 'alpha_bgr': res[2], 'fraction': res[3],
+                            'support': res[4], 'overshoot': res[5], 'mask': res[6],
                         }
         if best is not None and best['overshoot'] <= max_overshoot:
             refined.append(best)
@@ -457,16 +461,57 @@ def _refine_white_layers(observed, layers, scale, cfg, washed_out):
                         if r_try < 3:
                             continue
                         res = _eval_cv_circle(obs_f, scx, scy, r_try, cfg, min_fraction=min_f)
-                        if res is not None and res[0] > item['score'] and res[4] <= max_overshoot:
+                        if res is not None and res[0] > item['score'] and res[5] <= max_overshoot:
                             item = {
                                 'score': res[0], 'cx': scx, 'cy': scy, 'radius': r_try,
-                                'alpha': res[1], 'fraction': res[2], 'support': res[3],
-                                'overshoot': res[4], 'mask': res[5],
+                                'alpha': res[1], 'alpha_bgr': res[2], 'fraction': res[3],
+                                'support': res[4], 'overshoot': res[5], 'mask': res[6],
                             }
                             refined[i] = item
 
+    # Complete missing concentric harmonic rings (e.g., r, 2r, 3r, 4r) at confirmed centers.
+    by_center = {}
+    for item in refined:
+        by_center.setdefault((item['cx'], item['cy']), []).append(item)
+    min_harm_frac = 0.26 if washed_out else 0.35
+    harmonic_add = []
+    for (cx, cy), group in by_center.items():
+        radii = sorted(item['radius'] for item in group)
+        if len(radii) >= 2:
+            diffs = [b - a for a, b in zip(radii, radii[1:]) if b - a >= 5]
+            step = min(diffs + [radii[0]]) if diffs else radii[0]
+            probe_radii = [k * step for k in range(1, 6)]
+        else:
+            r0 = radii[0]
+            if r0 < 7 or group[0]['fraction'] < 0.35:
+                continue
+            probe_radii = [r0 // 2, 2 * r0, 3 * r0, 4 * r0]
+        existing_r = set(radii)
+        for r_try in probe_radii:
+            if r_try < 5 or r_try > max_rad or any(abs(r_try - er) <= 2 for er in existing_r):
+                continue
+            res = _eval_cv_circle(obs_f, cx, cy, r_try, cfg, min_fraction=min_harm_frac)
+            if res is not None and res[4] >= 15 and res[5] <= max_overshoot:
+                harmonic_add.append({
+                    'score': res[0], 'cx': cx, 'cy': cy, 'radius': r_try,
+                    'alpha': res[1], 'alpha_bgr': res[2], 'fraction': res[3],
+                    'support': res[4], 'overshoot': res[5], 'mask': res[6],
+                })
+                existing_r.add(r_try)
+    refined.extend(harmonic_add)
+
+    # Drop chromatic non-concentric sign-face impostors (e.g., red border vs white face).
+    center_counts = Counter((item['cx'], item['cy']) for item in refined)
+    clean_refined = []
+    for item in refined:
+        ab = item['alpha_bgr']
+        ratio_min_max = float(ab.min() / max(float(ab.max()), 1e-6))
+        if center_counts[(item['cx'], item['cy'])] == 1 and item['fraction'] < 0.85 and ratio_min_max < 0.62:
+            continue
+        clean_refined.append(item)
+
     dedup = []
-    for item in sorted(refined, key=lambda d: (d['fraction'] - d['overshoot'], d['support']), reverse=True):
+    for item in sorted(clean_refined, key=lambda d: (d['fraction'] - d['overshoot'], d['support']), reverse=True):
         if any(
             np.hypot(item['cx'] - prior['cx'], item['cy'] - prior['cy']) <= 2
             and abs(item['radius'] - prior['radius']) <= 1
@@ -582,7 +627,7 @@ def _select_white_layers(sample, cfg):
         all_layers = _detect_white_layers(sample, config=cfg)
     else:
         min_peak = (
-            min(cfg.min_group_peak_fraction, 0.25)
+            min(cfg.min_group_peak_fraction, 0.20)
             if washed_out else cfg.min_group_peak_fraction
         )
         cfg_detect = replace(cfg, require_concentric_pair=False, min_group_peak_fraction=min_peak)
@@ -605,19 +650,21 @@ def _select_white_layers(sample, cfg):
         [row for row in all_layers if row['fraction'] >= 0.70 and row['support'] >= 40 and row['radius'] >= side * 0.18]
         if cfg.allow_secondary_discs else []
     )
-    if concentric:
-        layers = list(concentric)
-        if cfg.allow_secondary_discs:
-            chosen_ids = {id(row) for row in layers}
-            for row in all_layers:
-                if id(row) not in chosen_ids and row['fraction'] >= 0.45 and row['support'] >= 35:
-                    layers.append(row)
-    elif high_conf_solo:
-        layers = list(high_conf_solo)
-        chosen_ids = {id(row) for row in layers}
+
+    def _with_secondary(base):
+        chosen_ids = {id(row) for row in base}
+        selected = list(base)
         for row in all_layers:
-            if id(row) not in chosen_ids and row['fraction'] >= 0.45 and row['support'] >= 35:
-                layers.append(row)
+            if id(row) in chosen_ids:
+                continue
+            if (row['fraction'] >= 0.45 and row['support'] >= 35) or (row['fraction'] >= 0.65 and row['support'] >= 20):
+                selected.append(row)
+        return selected
+
+    if concentric:
+        layers = _with_secondary(concentric) if cfg.allow_secondary_discs else list(concentric)
+    elif high_conf_solo:
+        layers = _with_secondary(high_conf_solo)
     elif not cfg.require_concentric_pair:
         layers = qualified
     elif washed_out:
@@ -650,7 +697,7 @@ def remove_white_circles(observed, *, config=None, **overrides):
     if not layers:
         return observed.copy()
 
-    T = np.ones((height, width), np.float32)
+    T = np.ones((height, width, 3), np.float32)
     confidence = np.zeros((height, width), np.float32)
     union = np.zeros((height, width), bool)
     if cfg.refine_exact_circle:
@@ -665,7 +712,7 @@ def remove_white_circles(observed, *, config=None, **overrides):
                 return observed.copy()
         for item in refined:
             selected = item['mask']
-            T[selected] *= 1 - item['alpha']
+            T[selected] *= (1.0 - item['alpha_bgr'])[None, :]
             certainty = (
                 1.0 if cfg.full_strength_inversion
                 else float(np.clip((item['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
@@ -686,18 +733,18 @@ def remove_white_circles(observed, *, config=None, **overrides):
     # Stage A — white layers: observed = T * original + 255 * (1 - T).
     T = np.maximum(T, 1.0 / cfg.max_inverse_gain)
     alpha = 1 - T
-    selected = alpha > 1e-4
+    selected = np.any(alpha > 1e-4, axis=2)
     obs = observed.astype(np.float32)
     damping = 1.0
     for _ in range(10):
         T_d = 1 - alpha * damping
-        restored = (obs - 255 * (1 - T_d[..., None])) / T_d[..., None]
+        restored = (obs - 255 * (1 - T_d)) / T_d
         risk = float(np.mean(np.any(restored[selected] < cfg.underflow_floor, axis=1))) if selected.any() else 0
         if risk <= cfg.max_underflow_risk:
             break
         damping *= cfg.damping_step
     T_d = 1 - alpha * damping
-    restored = (obs - 255 * (1 - T_d[..., None])) / T_d[..., None]
+    restored = (obs - 255 * (1 - T_d)) / T_d
     possible = (
         np.all(restored >= cfg.underflow_floor, axis=2)
         if cfg.refine_exact_circle else np.ones((height, width), bool)
