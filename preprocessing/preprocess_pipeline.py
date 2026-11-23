@@ -19,6 +19,7 @@ from traffic_sign.preprocessing.preprocess import (
     DEFAULT_BLACK_SPOT_CONFIG,
     DEFAULT_WHITE_CIRCLE_CONFIG,
     WhiteCircleConfig,
+    enhance_dark_sign,
     remove_black_spots,
     remove_white_circles,
 )
@@ -147,9 +148,10 @@ def apply_bilateral(img_bgr):
 #   1) validate_image + to_bgr_uint8
 #   2) remove_image_overlays (white circles + black spots; optionally pass
 #      `white_config` / `black_config` to tune strength)
-#   3) resize_image (square 128x128 by default)
-#   4) apply_clahe (local lightness contrast recovery)
-#   5) apply_bilateral (edge-preserving denoising)
+#   3) optionally enhance_dark_sign (conditional black-anchored LAB-L stretch + gamma)
+#   4) resize_image (square 128x128 by default)
+#   5) apply_clahe (local lightness contrast recovery)
+#   6) apply_bilateral (edge-preserving denoising)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
     img_bgr,
@@ -159,12 +161,25 @@ def preprocess_pipeline(
     input_format="bgr",
     white_config=None,
     black_config=None,
+    enhance_dark=False,
+    dark_gamma=0.80,
+    dark_clip_limit=0.0,
+    dark_max_gain=4.5,
+    dark_threshold=50.0,
 ):
     """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
     out = to_bgr_uint8(img_bgr, input_format=input_format)
     if clean_overlays:
         out = remove_image_overlays(out, white_config=white_config, black_config=black_config)
+    if enhance_dark:
+        out = enhance_dark_sign(
+            out,
+            gamma=dark_gamma,
+            clip_limit=dark_clip_limit,
+            max_gain=dark_max_gain,
+            dark_threshold=dark_threshold,
+        )
     out = resize_image(out, size=size)
     out = apply_clahe(out)
     out = apply_bilateral(out)
@@ -181,6 +196,7 @@ __all__ = [
     "remove_white_overlays",
     "remove_black_overlays",
     "remove_image_overlays",
+    "enhance_dark_sign",
     "resize_image",
     "apply_clahe",
     "apply_bilateral",

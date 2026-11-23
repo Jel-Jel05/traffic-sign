@@ -87,6 +87,7 @@ class BlackSpotConfig:
     min_spot_area_fraction: float = 0.008  # Min candidate spot area relative to image size
     min_colored_boundary_pairs: int = 6  # Min colored edge pixels (protects black digits on white)
     min_colored_boundary_ratio: float = 0.10  # Min share of colored edge pixels in fit
+    scale_for_dark_images: bool = True  # Gently scale brightness gates when p95 max-channel < 120
 
     def __post_init__(self):
         if self.full_removal_confidence <= 0:
@@ -934,12 +935,19 @@ def _dark_boundary_pairs(observed, mask):
     return np.concatenate(inside), np.concatenate(outside)
 
 
+def _dark_brightness_scale(observed):
+    """Scale factor in [0.15, 1.0]: 1.0 on normal crops, lower on very dark crops."""
+    p95 = float(np.percentile(observed.max(axis=2), 95))
+    return float(np.clip(p95 / 120.0, 0.15, 1.0))
+
+
 def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Fit observed = T * original + offset, where offset = alpha * overlay_color."""
     inner, outer = _dark_boundary_pairs(observed, mask)
     if len(inner) < 12:
         return None
-    darker_inside = np.mean(outer - inner, axis=1) > 10
+    s = _dark_brightness_scale(observed) if config.scale_for_dark_images else 1.0
+    darker_inside = np.mean(outer - inner, axis=1) > max(2.5, 10.0 * s)
     if darker_inside.mean() < config.min_darker_ratio:
         return None
     outer_colors, observed_colors = outer[darker_inside], inner[darker_inside]
@@ -947,7 +955,7 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
     centered_inner = observed_colors - observed_colors.mean(axis=1, keepdims=True)
     energy = np.sum(centered_outer * centered_outer, axis=1)
     color_transmission = np.sum(centered_outer * centered_inner, axis=1) / np.maximum(energy, 1)
-    colored = energy > 150
+    colored = energy > max(14.0, 150.0 * s * s)
     guesses = list(np.arange(0.10, 0.86, 0.05))
     if config.min_transmission < 0.07:
         guesses = [config.min_transmission] + guesses
@@ -955,18 +963,29 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
         histogram, bins = np.histogram(color_transmission[colored], bins=np.arange(0.05, 0.91, 0.025))
         guesses.extend((bins[index] + bins[index + 1]) / 2
                        for index in np.argsort(histogram)[-3:] if histogram[index])
+    neutral_tol = max(2.0, 8.0 * s)
+    mode_tol = max(1.5, 5.0 * s)
+    max_off = max(10.0, 55.0 * s)
+    bin_step = max(1.0, 3.0 * s)
     best = None
     for T in guesses:
         offsets = observed_colors - T * outer_colors
-        neutral = np.ptp(offsets, axis=1) < 8
+        neutral = np.ptp(offsets, axis=1) < neutral_tol
         offset_values = np.median(offsets, axis=1)
-        valid = neutral & (offset_values >= -3) & (offset_values <= 55)
+        valid = neutral & (offset_values >= -3.0 * s) & (offset_values <= max_off)
         if valid.sum() < 8:
             continue
-        histogram, bins = np.histogram(offset_values[valid], bins=np.arange(-4, 60, 3))
-        index = np.argmax(histogram)
+        histogram, bins = np.histogram(
+            offset_values[valid],
+            bins=np.arange(-4.0 * s, max_off + bin_step + 1.0, bin_step),
+        )
+        index = int(np.argmax(histogram))
         mode = (bins[index] + bins[index + 1]) / 2
-        good = valid & (np.abs(offset_values - mode) < 5) & (np.max(np.abs(offsets - mode), axis=1) < 8)
+        good = (
+            valid
+            & (np.abs(offset_values - mode) < mode_tol)
+            & (np.max(np.abs(offsets - mode), axis=1) < neutral_tol)
+        )
         support = int(good.sum())
         if best is None or support > best[0]:
             best = (support, T, mode, good)
@@ -975,14 +994,17 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
     support, T, offset, good = best
     # A single flat gray transition cannot identify both transmission and offset.
     if (support < 10 or support / len(inner) < config.min_fit_support_fraction
-            or np.std(outer_colors[good]) < 12):
+            or np.std(outer_colors[good]) < max(2.5, 12.0 * s)):
         return None
+    fit_tol = max(2.0, 7.0 * s)
     for _ in range(2):
+        if good.sum() < 4:
+            return None
         design = np.column_stack((outer_colors[good].ravel(), np.ones(good.sum() * 3)))
         T, offset = np.linalg.lstsq(design, observed_colors[good].ravel(), rcond=None)[0]
-        good = np.max(np.abs(observed_colors - (T * outer_colors + offset)), axis=1) < 7
-    if not (config.min_transmission <= T <= 0.86 and -2 <= offset <= 55
-            and offset / max(0.01, 1 - T) <= 70):
+        good = np.max(np.abs(observed_colors - (T * outer_colors + offset)), axis=1) < fit_tol
+    if not (config.min_transmission <= T <= 0.86 and -2.0 * s <= offset <= max_off
+            and offset / max(0.01, 1 - T) <= max(16.0, 70.0 * s)):
         return None
     fraction = int(good.sum()) / len(inner)
     if fraction < config.min_boundary_fraction:
@@ -998,15 +1020,44 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG):
     if np.mean(np.any((restored < -12) | (restored > 267), axis=1)) > 0.12:
         return None
     residual = float(np.median(np.abs(observed_colors[good] - (T * outer_colors[good] + offset))))
-    confidence = float(np.clip((fraction - 0.15) / 0.50, 0, 1) * np.clip(1 - residual / 12, 0.2, 1))
+    confidence = float(
+        np.clip((fraction - 0.15) / 0.50, 0, 1) * np.clip(1 - residual / max(3.5, 12.0 * s), 0.2, 1)
+    )
     confidence *= float(np.clip(T / 0.12, 0.35, 1))
     alpha = 1 - T
     return dict(T=T, alpha=alpha, offset=offset, confidence=confidence)
 
 
+def _fill_enclosed_holes(mask, gray, s):
+    """Fill small 4-connected internal dark holes without leaking outward or brightening un-occluded gaps."""
+    if not mask.any():
+        return mask
+    max_hole = max(16, round(int(mask.sum()) * 0.12))
+    dark_limit = float(gray[mask].max()) + max(2.5, 5.0 * s)
+    inv = (~mask).astype(np.uint8)
+    n_c, lbl, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    out = mask.copy()
+    adj_kernel = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.uint8)
+    for c in range(1, n_c):
+        if stats[c, cv2.CC_STAT_AREA] > max_hole:
+            continue
+        comp = lbl == c
+        if comp[0].any() or comp[-1].any() or comp[:, 0].any() or comp[:, -1].any():
+            continue
+        fill_px = comp & (gray <= dark_limit)
+        if fill_px.sum() == comp.sum():
+            out |= comp
+        elif fill_px.any():
+            adj = cv2.dilate(out.astype(np.uint8), adj_kernel) > 0
+            out |= (fill_px & adj)
+    return out
+
+
 def _extend_dark_region(observed, seed, fit, proposals, config=DEFAULT_BLACK_SPOT_CONFIG):
     """Follow the same dark layer across colored and white sign material."""
-    observed = observed.astype(np.float32)
+    s = _dark_brightness_scale(observed) if config.scale_for_dark_images else 1.0
+    observed_f = observed.astype(np.float32)
+    gray = observed_f.mean(axis=2)
     best = (seed, fit)
     radius = max(2, round(min(seed.shape) * 0.10))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1,) * 2)
@@ -1019,48 +1070,67 @@ def _extend_dark_region(observed, seed, fit, proposals, config=DEFAULT_BLACK_SPO
             continue
         matches.append((intersection / max(1, proposal.sum()), proposal))
     proposals_to_check = [seed] + [proposal for _, proposal in sorted(matches, key=lambda row: -row[0])[:8]]
+    bin_w = max(2, round(8 * s))
+    n_bins = 256 // bin_w + 1
+    ext_err = max(1.5, config.mask_extension_error * s)
+    ext_margin = max(0.75, config.mask_extension_margin * s)
+    min_comp = max(6, round(seed.size * 0.002))
     for proposal in proposals_to_check:
-        pixels = observed[~proposal]
+        pixels = observed_f[~proposal]
         if len(pixels) < 10:
             continue
-        bins = (pixels // 8).astype(int)
-        keys = bins[:, 0] * 1024 + bins[:, 1] * 32 + bins[:, 2]
-        counts = np.bincount(keys, minlength=32768)
+        bins = (pixels // bin_w).astype(int)
+        keys = bins[:, 0] * (n_bins * n_bins) + bins[:, 1] * n_bins + bins[:, 2]
+        _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
         common = np.argsort(counts)[-24:]
-        palette = np.array([pixels[keys == key].mean(axis=0) for key in common
-                            if counts[key] >= max(2, len(pixels) * 0.003)], dtype=np.float32).reshape(-1, 3)
-        gray = observed.mean(axis=2)
-        neutral_material = (np.ptp(observed, axis=2) < 20) & (gray > np.percentile(gray[seed], 90) + 10)
-        bright = observed[(~seed) & ((gray >= np.percentile(gray, 85)) | neutral_material)]
+        palette = np.array(
+            [pixels[inv == idx].mean(axis=0) for idx in common if counts[idx] >= max(2, len(pixels) * 0.003)],
+            dtype=np.float32,
+        ).reshape(-1, 3)
+        neutral_material = (
+            (np.ptp(observed_f, axis=2) < max(6.0, 20.0 * s))
+            & (gray > np.percentile(gray[seed], 90) + max(2.5, 10.0 * s))
+        )
+        bright = observed_f[(~seed) & ((gray >= np.percentile(gray, 85)) | neutral_material)]
         if len(bright):
-            bright_keys = (bright // 8).astype(int) @ np.array([1024, 32, 1])
-            bright_counts = np.bincount(bright_keys, minlength=32768)
-            extra = [bright[bright_keys == key].mean(axis=0) for key in np.argsort(bright_counts)[-12:]
-                     if bright_counts[key] >= 3]
+            b_bins = (bright // bin_w).astype(int)
+            b_keys = b_bins[:, 0] * (n_bins * n_bins) + b_bins[:, 1] * n_bins + b_bins[:, 2]
+            _, b_inv, b_counts = np.unique(b_keys, return_inverse=True, return_counts=True)
+            extra = [bright[b_inv == idx].mean(axis=0) for idx in np.argsort(b_counts)[-12:] if b_counts[idx] >= 3]
             if extra:
                 palette = np.vstack((palette, extra))
         if len(palette) < 2:
             continue
         transformed = fit['T'] * palette + fit['offset']
-        inside_colors = observed[proposal]
+        inside_colors = observed_f[proposal]
         normal_error = np.min(np.max(np.abs(inside_colors[:, None] - palette), axis=2), axis=1)
         dark_error = np.min(np.max(np.abs(inside_colors[:, None] - transformed), axis=2), axis=1)
-        neutral_continuation = ((np.ptp(inside_colors, axis=1) < 15)
-                                & (inside_colors.mean(axis=1) > fit['offset'] + 8) & (dark_error < 6))
+        neutral_continuation = (
+            (np.ptp(inside_colors, axis=1) < max(4.0, 15.0 * s))
+            & (inside_colors.mean(axis=1) > fit['offset'] + max(2.0, 8.0 * s))
+            & (dark_error < max(1.5, 6.0 * s))
+        )
         compatible = (
-            (dark_error < config.mask_extension_error)
-            & ((dark_error + config.mask_extension_margin < normal_error) | neutral_continuation)
+            (dark_error < ext_err)
+            & ((dark_error + ext_margin < normal_error) | neutral_continuation)
         )
         refined = np.zeros(seed.shape, bool)
         refined[proposal] = compatible
-        _, labels = cv2.connectedComponents(refined.astype(np.uint8), connectivity=8)
-        keep = np.unique(labels[seed])
-        refined = np.isin(labels, keep[keep > 0])
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(
+            refined.astype(np.uint8), connectivity=4,
+        )
+        keep = [
+            lbl for lbl in np.unique(labels[seed])
+            if lbl > 0 and stats[lbl, cv2.CC_STAT_AREA] >= min_comp
+        ]
+        refined = np.isin(labels, keep) if keep else np.zeros(seed.shape, bool)
+        if refined.any():
+            refined = _fill_enclosed_holes(refined, gray, s)
         if proposal is seed:
             # Exclude pixels already explained by unmodified exterior colors.
             best = (refined, fit)
             continue
-        candidate_fit = _fit_dark_layer(observed, refined, config=config)
+        candidate_fit = _fit_dark_layer(observed_f, refined, config=config)
         if (candidate_fit and refined.sum() > best[0].sum() * 1.05
                 and candidate_fit['confidence'] >= fit['confidence'] * 0.8):
             best = (refined, candidate_fit)
@@ -1081,6 +1151,7 @@ def remove_black_spots(observed, *, config=None, **overrides):
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
+    dark_scale = _dark_brightness_scale(sample) if cfg.scale_for_dark_images else 1.0
     candidates = _dark_region_candidates(sample, config=cfg)
     strength = np.zeros(sample.shape[:2], np.float32)
     T = np.ones(sample.shape[:2], np.float32)
@@ -1092,13 +1163,18 @@ def remove_black_spots(observed, *, config=None, **overrides):
         fit = _fit_dark_layer(sample, region, config=cfg)
         if fit is None or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
             continue
+        strong_poly = (
+            kind != 'connected dark shape'
+            and fit['confidence'] >= cfg.min_interior_confidence * 0.65
+        )
         layer = next((layer for layer in layers
                       if abs(layer['fit']['T'] - fit['T']) < 0.035
                       and abs(layer['fit']['offset'] - fit['offset']) < 3), None)
         if layer is None:
-            layers.append(dict(region=region.copy(), fit=fit, kind=kind))
+            layers.append(dict(region=region.copy(), fit=fit, kind=kind, has_polygon=strong_poly))
         else:
             layer['region'] |= region
+            layer['has_polygon'] = layer['has_polygon'] or strong_poly
             if fit['confidence'] > layer['fit']['confidence']:
                 layer['fit'], layer['kind'] = fit, kind
     for layer in layers:
@@ -1107,10 +1183,12 @@ def remove_black_spots(observed, *, config=None, **overrides):
         if combined_fit and combined_fit['confidence'] > fit['confidence']:
             fit = combined_fit
         region, fit = _extend_dark_region(sample, region, fit, candidates, config=cfg)
+        if dark_scale < 0.6 and region.mean() < 0.025:
+            continue
         touches_border = region[0].any() or region[-1].any() or region[:, 0].any() or region[:, -1].any()
         minimum_confidence = (
             cfg.min_border_confidence
-            if kind == 'connected dark shape' and touches_border
+            if (not layer['has_polygon']) and touches_border
             else cfg.min_interior_confidence
         )
         if fit['confidence'] < minimum_confidence or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
@@ -1147,6 +1225,54 @@ def remove_overlays(observed, *, white_config=None, black_config=None):
         remove_white_circles(observed, config=white_config),
         config=black_config,
     )
+
+
+def enhance_dark_sign(
+    img_bgr,
+    *,
+    gamma=0.80,
+    clip_limit=1.5,
+    max_gain=4.5,
+    dark_threshold=50.0,
+    tile_grid_size=(4, 4),
+):
+    """Conditionally enhance severely underexposed BGR uint8 signs in LAB-L.
+
+    Leaves crops with mean LAB lightness >= `dark_threshold` untouched.
+    Applies a black-anchored bounded contrast stretch (`max_gain`) followed by
+    gentle midtone gamma (< 1 lifts shadows) and optional mild CLAHE
+    (`clip_limit=0` skips CLAHE). The input is never modified.
+    """
+    if gamma <= 0:
+        raise ValueError("gamma must be > 0.")
+    if clip_limit < 0:
+        raise ValueError("clip_limit must be >= 0.")
+    if max_gain <= 0:
+        raise ValueError("max_gain must be > 0.")
+    if dark_threshold < 0:
+        raise ValueError("dark_threshold must be >= 0.")
+
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    lightness = lab[:, :, 0]
+    if float(lightness.mean()) >= dark_threshold:
+        return img_bgr.copy()
+
+    lf = lightness.astype(np.float32)
+    lo = float(np.percentile(lf, 2))
+    hi = float(np.percentile(lf, 98))
+    target_low = min(lo, 8.0)
+    gain = min((180.0 - target_low) / max(hi - lo, 12.0), max_gain)
+    stretched = np.clip(target_low + (lf - lo) * gain, 0.0, 255.0)
+    if gamma != 1.0:
+        span = max(255.0 - target_low, 1.0)
+        norm = np.clip((stretched - target_low) / span, 0.0, 1.0)
+        stretched = target_low + span * (norm ** gamma)
+    lightness = np.clip(np.rint(stretched), 0, 255).astype(np.uint8)
+    if clip_limit > 0:
+        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+        lightness = clahe.apply(lightness)
+    lab[:, :, 0] = lightness
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
 def preprocess(img_bgr, *, size=IMG_SIZE, method="none"):
