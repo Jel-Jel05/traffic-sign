@@ -4,6 +4,7 @@ Input/output are BGR uint8. The default only resizes to the shared IMG_SIZE.
 See preprocessing.ipynb for measured choices methods are alternatives, not a stack.
 """
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import combinations
@@ -29,7 +30,9 @@ class WhiteCircleConfig:
     enable_global_veil: bool = True  # Toggle gentle global white-veil removal after circles
     veil_target_black: float = 28.0  # Target dark-pixel floor after gentle veil lift
     max_veil_opacity: float = 0.60  # Upper bound on global white-veil alpha (0..1)
-    snap_rim_mask: bool = True  # Snap ~2px disc rim to edge and guard per-pixel underflow
+    refine_exact_circle: bool = True  # Snap coarse circles to exact discrete cv2.circle edges
+    full_strength_inversion: bool = True  # Invert refined glare layers at full strength (1.0 * damping)
+    remove_small_flares: bool = True  # Remove small synthetic r=2 and r=1 '+' white flares
 
     # --- Detection sensitivity (controls which circles are detected) ---
     min_certainty: float = 0.55  # Min certainty score [0..1] to accept a circle
@@ -356,43 +359,220 @@ def _detect_white_layers(observed, config=DEFAULT_WHITE_CIRCLE_CONFIG):
     return layers
 
 
-def _snap_white_disc_mask(observed, cx, cy, radius, alpha):
-    """Snap the ~2px disc boundary to pixels that actually carry the white layer."""
-    height, width = observed.shape[:2]
-    yy, xx = np.mgrid[0:height, 0:width]
-    dx = xx - cx
-    dy = yy - cy
-    dist = np.hypot(dx, dy)
-    r_eff = max(0.5, radius - 0.35)
+def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
+    """Score an exact integer cv2.circle disc by its 4-connected white boundary pairs."""
+    height, width = obs_f.shape[:2]
+    mask_u8 = np.zeros((height, width), np.uint8)
+    cv2.circle(mask_u8, (int(cx), int(cy)), int(radius), 1, -1)
+    mask = mask_u8 > 0
+    area = int(mask.sum())
+    if area < 9 or area >= height * width - 4:
+        return None
 
-    mask = dist < (r_eff - 1.1)
-    rim = (dist >= (r_eff - 1.1)) & (dist <= (r_eff + 1.2))
-    if not rim.any():
-        return mask
+    pairs_in, pairs_out = [], []
+    for oy, ox in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        ys = slice(max(0, -oy), height - max(0, oy))
+        xs = slice(max(0, -ox), width - max(0, ox))
+        yt = slice(max(0, oy), height - max(0, -oy))
+        xt = slice(max(0, ox), width - max(0, -ox))
+        edge = mask[ys, xs] & ~mask[yt, xt]
+        if edge.any():
+            pairs_in.append(obs_f[ys, xs][edge])
+            pairs_out.append(obs_f[yt, xt][edge])
+    if not pairs_in:
+        return None
 
-    ry, rx = np.nonzero(rim)
-    r_dist = np.maximum(dist[ry, rx], 1e-6)
-    ux = dx[ry, rx] / r_dist
-    uy = dy[ry, rx] / r_dist
-    raw_out_x = cx + (r_eff + 2.0) * ux
-    raw_out_y = cy + (r_eff + 2.0) * uy
-    out_x = np.clip(np.rint(raw_out_x).astype(int), 0, width - 1)
-    out_y = np.clip(np.rint(raw_out_y).astype(int), 0, height - 1)
+    pin = np.vstack(pairs_in)
+    pout = np.vstack(pairs_out)
+    usable = (255.0 - pout).min(axis=1) > 8.0
+    if usable.sum() < 10:
+        return None
+    pin, pout = pin[usable], pout[usable]
 
+    diff = pin - pout
+    ratio = diff / (255.0 - pout)
+    a = np.median(ratio, axis=1)
+    consistent = (
+        (a >= 12.0 / 255.0) & (a < cfg.max_white_opacity)
+        & (np.ptp(ratio, axis=1) < cfg.max_channel_spread)
+        & (diff.min(axis=1) >= 1.0)
+    )
+    if consistent.sum() < 8:
+        return None
+
+    bin_top = max(0.901, cfg.max_white_opacity + 0.051)
+    hist, bins = np.histogram(a[consistent], bins=np.arange(0, bin_top, 0.02))
+    idx = int(np.argmax(hist))
+    mode = 0.5 * (bins[idx] + bins[idx + 1])
+    cluster = consistent & (np.abs(a - mode) < 0.035)
+    support = int(cluster.sum())
+    fraction = support / len(a)
+    min_f = cfg.min_boundary_fraction if min_fraction is None else min_fraction
+    if support < 10 or fraction < min_f:
+        return None
+
+    overshoot = float((diff.min(axis=1) < 0).mean())
+    alpha = float(np.median(a[cluster]))
+    score = fraction - 1.5 * overshoot + 0.001 * support
+    return score, alpha, fraction, support, overshoot, mask
+
+
+def _refine_white_layers(observed, layers, scale, cfg, washed_out):
+    """Snap coarse circle candidates onto exact native-res cv2.circle boundaries."""
     obs_f = observed.astype(np.float32)
-    p_val = obs_f[ry, rx]
-    out_val = obs_f[out_y, out_x]
-    pred_in = (1.0 - alpha) * out_val + 255.0 * alpha
-    err_in = np.mean(np.abs(p_val - pred_in), axis=1)
-    err_out = np.mean(np.abs(p_val - out_val), axis=1)
-    in_expected = (err_in + 1.5 < err_out) & (np.mean(p_val - out_val, axis=1) > 2.0)
-    oob = (raw_out_x < 0) | (raw_out_x > width - 1) | (raw_out_y < 0) | (raw_out_y > height - 1)
-    mask[ry, rx] = np.where(oob, dist[ry, rx] <= r_eff, in_expected)
-    return mask
+    min_f = min(cfg.min_boundary_fraction, 0.16)
+    max_overshoot = 0.22 if washed_out else 0.14
+    refined = []
+
+    for row in layers:
+        gx = round(row['cx'] / scale)
+        gy = round(row['cy'] / scale)
+        gr = round(row['radius'] / scale)
+        best = None
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                for dr in range(-2, 3):
+                    r_try = gr + dr
+                    if r_try < 3:
+                        continue
+                    res = _eval_cv_circle(obs_f, gx + dx, gy + dy, r_try, cfg, min_fraction=min_f)
+                    if res is not None and (best is None or res[0] > best['score']):
+                        best = {
+                            'score': res[0], 'cx': gx + dx, 'cy': gy + dy, 'radius': r_try,
+                            'alpha': res[1], 'fraction': res[2], 'support': res[3],
+                            'overshoot': res[4], 'mask': res[5],
+                        }
+        if best is not None and best['overshoot'] <= max_overshoot:
+            refined.append(best)
+
+    # Align nearby circles to confirmed concentric centers (2+ layers sharing (cx, cy)).
+    center_counts = Counter((item['cx'], item['cy']) for item in refined)
+    strong_centers = [center for center, count in center_counts.items() if count >= 2]
+    if strong_centers:
+        for i, item in enumerate(refined):
+            for scx, scy in strong_centers:
+                if (item['cx'], item['cy']) != (scx, scy) and np.hypot(item['cx'] - scx, item['cy'] - scy) <= 4.5:
+                    for dr in range(-3, 4):
+                        r_try = item['radius'] + dr
+                        if r_try < 3:
+                            continue
+                        res = _eval_cv_circle(obs_f, scx, scy, r_try, cfg, min_fraction=min_f)
+                        if res is not None and res[0] > item['score'] and res[4] <= max_overshoot:
+                            item = {
+                                'score': res[0], 'cx': scx, 'cy': scy, 'radius': r_try,
+                                'alpha': res[1], 'fraction': res[2], 'support': res[3],
+                                'overshoot': res[4], 'mask': res[5],
+                            }
+                            refined[i] = item
+
+    dedup = []
+    for item in sorted(refined, key=lambda d: (d['fraction'] - d['overshoot'], d['support']), reverse=True):
+        if any(
+            np.hypot(item['cx'] - prior['cx'], item['cy'] - prior['cy']) <= 2
+            and abs(item['radius'] - prior['radius']) <= 1
+            for prior in dedup
+        ):
+            continue
+        dedup.append(item)
+    return dedup
+
+
+def _remove_small_white_flares(img_f, cfg):
+    """Remove small r=2 (13px) and r=1 (5px '+' cross) synthetic white flare spots."""
+    height, width = img_f.shape[:2]
+    out = img_f.copy()
+    if min(height, width) < 7:
+        return out
+
+    templates = []
+    for rad in (2, 1):
+        size = 2 * rad + 5
+        mid = rad + 2
+        disc = np.zeros((size, size), np.uint8)
+        cv2.circle(disc, (mid, mid), rad, 1, -1)
+        in_pts = np.argwhere(disc > 0) - mid
+        pairs = [
+            (dy, dx, dy + oy, dx + ox)
+            for dy, dx in in_pts
+            for oy, ox in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if disc[mid + dy + oy, mid + dx + ox] == 0
+        ]
+        templates.append((rad, in_pts, pairs))
+
+    for _ in range(3):
+        found = []
+        for rad, in_pts, pairs in templates:
+            min_pairs = 6 if rad == 1 else 12
+            min_frac = 0.58 if rad == 1 else 0.70
+            for cy in range(rad, height - rad):
+                for cx in range(rad, width - rad):
+                    pa, ps, pd, p_in_list, p_out_list = [], [], [], [], []
+                    for dy, dx, ny, nx in pairs:
+                        oy, ox = cy + ny, cx + nx
+                        if not (0 <= oy < height and 0 <= ox < width):
+                            continue
+                        pin = out[cy + dy, cx + dx]
+                        pout = out[oy, ox]
+                        denom = 255.0 - pout
+                        if denom.min() <= 10.0:
+                            continue
+                        diff = pin - pout
+                        ratio = diff / denom
+                        pa.append(float(np.median(ratio)))
+                        ps.append(float(np.ptp(ratio)))
+                        pd.append(float(diff.min()))
+                        p_in_list.append(pin)
+                        p_out_list.append(pout)
+                    if len(pa) < min_pairs:
+                        continue
+                    pa_arr, ps_arr, pd_arr = np.array(pa), np.array(ps), np.array(pd)
+                    ok = (
+                        (pa_arr >= 0.08) & (pa_arr <= cfg.max_white_opacity)
+                        & (ps_arr < cfg.max_channel_spread + 0.06) & (pd_arr >= 4.0)
+                    )
+                    if ok.mean() < min_frac:
+                        continue
+                    hist, bins = np.histogram(pa_arr[ok], bins=np.arange(0, 0.901, 0.04))
+                    mode = 0.5 * (bins[int(np.argmax(hist))] + bins[int(np.argmax(hist)) + 1])
+                    inliers = ok & (np.abs(pa_arr - mode) < 0.075)
+                    if inliers.mean() < min_frac:
+                        continue
+                    a_med = float(np.median(pa_arr[inliers]))
+                    T = 1.0 - a_med
+                    ys, xs = cy + in_pts[:, 0], cx + in_pts[:, 1]
+                    rest = (out[ys, xs] - 255.0 * a_med) / T
+                    if np.any(rest < cfg.underflow_floor):
+                        continue
+                    pin_arr, pout_arr = np.array(p_in_list), np.array(p_out_list)
+                    rest_edge = np.clip((pin_arr - 255.0 * a_med) / T, 0, 255)
+                    err_before = float(np.mean(np.abs(pin_arr - pout_arr)))
+                    err_after = float(np.mean(np.abs(rest_edge - pout_arr)))
+                    if err_after >= err_before * 0.78:
+                        continue
+                    score = float(inliers.mean()) + (err_before - err_after) / 40.0
+                    found.append((score, a_med, in_pts, cy, cx))
+        if not found:
+            break
+        found.sort(key=lambda item: item[0], reverse=True)
+        used = np.zeros((height, width), bool)
+        applied = 0
+        for _, a_med, in_pts, cy, cx in found:
+            ys, xs = cy + in_pts[:, 0], cx + in_pts[:, 1]
+            if np.any(used[ys, xs]):
+                continue
+            rest = (out[ys, xs] - 255.0 * a_med) / (1.0 - a_med)
+            if np.any(rest < cfg.underflow_floor):
+                continue
+            out[ys, xs] = np.clip(rest, 0, 255)
+            used[ys, xs] = True
+            applied += 1
+        if applied == 0:
+            break
+    return out
 
 
 def _select_white_layers(sample, cfg):
-    """Select concentric glare pairs, plus secondary or washed-out discs."""
+    """Select concentric glare pairs, standalone discs, secondary discs, or washed-out discs."""
     sh, sw = sample.shape[:2]
     side = min(sh, sw)
     p5_min = float(np.percentile(sample.min(axis=2), 5))
@@ -421,6 +601,10 @@ def _select_white_layers(sample, cfg):
             for other in qualified
         )
     ]
+    high_conf_solo = (
+        [row for row in all_layers if row['fraction'] >= 0.70 and row['support'] >= 40 and row['radius'] >= side * 0.18]
+        if cfg.allow_secondary_discs else []
+    )
     if concentric:
         layers = list(concentric)
         if cfg.allow_secondary_discs:
@@ -428,13 +612,19 @@ def _select_white_layers(sample, cfg):
             for row in all_layers:
                 if id(row) not in chosen_ids and row['fraction'] >= 0.45 and row['support'] >= 35:
                     layers.append(row)
+    elif high_conf_solo:
+        layers = list(high_conf_solo)
+        chosen_ids = {id(row) for row in layers}
+        for row in all_layers:
+            if id(row) not in chosen_ids and row['fraction'] >= 0.45 and row['support'] >= 35:
+                layers.append(row)
     elif not cfg.require_concentric_pair:
         layers = qualified
     elif washed_out:
         layers = [
             row for row in all_layers
             if row['radius'] >= side * 0.22
-            and row['support'] >= 20
+            and row['support'] >= 18
             and row['fraction'] >= max(cfg.min_boundary_fraction, 0.25)
         ]
     else:
@@ -463,23 +653,35 @@ def remove_white_circles(observed, *, config=None, **overrides):
     T = np.ones((height, width), np.float32)
     confidence = np.zeros((height, width), np.float32)
     union = np.zeros((height, width), bool)
-    for row in layers:
-        certainty = float(np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
-        if washed_out and row['support'] >= 20 and row['fraction'] >= 0.25:
-            certainty = max(certainty, 0.65)
-        if cfg.snap_rim_mask:
-            selected = _snap_white_disc_mask(
-                observed, row['cx'] / scale, row['cy'] / scale,
-                row['radius'] / scale, row['alpha'],
+    if cfg.refine_exact_circle:
+        refined = _refine_white_layers(observed, layers, scale, cfg, washed_out)
+        if not refined:
+            return observed.copy()
+        if not washed_out and cfg.require_concentric_pair and len(refined) < 2:
+            if not any(
+                item['fraction'] >= 0.72 and item['overshoot'] <= 0.06 and item['support'] >= 40
+                for item in refined
+            ):
+                return observed.copy()
+        for item in refined:
+            selected = item['mask']
+            T[selected] *= 1 - item['alpha']
+            certainty = (
+                1.0 if cfg.full_strength_inversion
+                else float(np.clip((item['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
             )
-        else:
+            confidence[selected] = np.maximum(confidence[selected], certainty)
+            union |= selected
+    else:
+        for row in layers:
+            certainty = float(np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
             mask = np.zeros((height, width), np.uint8)
             cv2.circle(mask, (round(row['cx'] / scale), round(row['cy'] / scale)),
                        round(row['radius'] / scale), 1, -1)
             selected = mask > 0
-        T[selected] *= 1 - row['alpha']
-        confidence[selected] = np.maximum(confidence[selected], certainty)
-        union |= selected
+            T[selected] *= 1 - row['alpha']
+            confidence[selected] = np.maximum(confidence[selected], certainty)
+            union |= selected
 
     # Stage A — white layers: observed = T * original + 255 * (1 - T).
     T = np.maximum(T, 1.0 / cfg.max_inverse_gain)
@@ -498,7 +700,7 @@ def remove_white_circles(observed, *, config=None, **overrides):
     restored = (obs - 255 * (1 - T_d[..., None])) / T_d[..., None]
     possible = (
         np.all(restored >= cfg.underflow_floor, axis=2)
-        if cfg.snap_rim_mask else np.ones((height, width), bool)
+        if cfg.refine_exact_circle else np.ones((height, width), bool)
     )
     restored_clipped = np.clip(restored, 0, 255)
     weight = confidence * damping
@@ -506,9 +708,13 @@ def remove_white_circles(observed, *, config=None, **overrides):
     out_f = obs.copy()
     out_f[mask] = obs[mask] * (1 - weight[mask, None]) + restored_clipped[mask] * weight[mask, None]
 
+    # Stage A2 — small synthetic r=2 / r=1 '+' flare spots on confirmed glare images.
+    if cfg.remove_small_flares:
+        out_f = _remove_small_white_flares(out_f, cfg)
+
     # Stage B — optional gentle uniform veil lift after circles (prevents rim step edges).
     if cfg.enable_global_veil and (~union).sum() >= max(5, height * width * 0.01):
-        floor = float(np.percentile(out_f.min(axis=2), 5))
+        floor = float(np.percentile(out_f.min(axis=2), 1))
         if cfg.min_veil_floor <= floor < cfg.max_veil_floor and floor > cfg.veil_target_black + 15.0:
             veil_alpha = min(
                 (floor - cfg.veil_target_black) / (255.0 - cfg.veil_target_black),
