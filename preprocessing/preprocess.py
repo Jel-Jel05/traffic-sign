@@ -26,6 +26,10 @@ class WhiteCircleConfig:
     damping_step: float = 0.8  # Backoff multiplier per damping iteration (0..1]
     min_veil_floor: float = 75.0  # Min background brightness to remove shared white haze
     max_veil_floor: float = 220.0  # Max background brightness to remove shared white haze
+    enable_global_veil: bool = True  # Toggle gentle global white-veil removal after circles
+    veil_target_black: float = 28.0  # Target dark-pixel floor after gentle veil lift
+    max_veil_opacity: float = 0.60  # Upper bound on global white-veil alpha (0..1)
+    snap_rim_mask: bool = True  # Snap ~2px disc rim to edge and guard per-pixel underflow
 
     # --- Detection sensitivity (controls which circles are detected) ---
     min_certainty: float = 0.55  # Min certainty score [0..1] to accept a circle
@@ -36,6 +40,8 @@ class WhiteCircleConfig:
     min_arc_coverage_deg: float = 40.0  # Min angular span (degrees) for circle fit
     max_arc_fit_error: float = 0.5  # Max median pixel fit error for circle arcs
     require_concentric_pair: bool = True  # Require 2+ concentric circles (protects white signs)
+    allow_secondary_discs: bool = True  # Accept strong off-center discs when concentric glare exists
+    washed_out_floor: float = 90.0  # Allow standalone discs if p5 min-channel >= floor (>=256 disables)
 
     def __post_init__(self):
         if self.max_inverse_gain <= 0:
@@ -48,6 +54,12 @@ class WhiteCircleConfig:
             raise ValueError("damping_step must be in (0, 1].")
         if not (0 < self.max_white_opacity < 1):
             raise ValueError("max_white_opacity must be in (0, 1).")
+        if not (0 <= self.veil_target_black < 255):
+            raise ValueError("veil_target_black must be in [0, 255).")
+        if not (0 < self.max_veil_opacity < 1):
+            raise ValueError("max_veil_opacity must be in (0, 1).")
+        if self.washed_out_floor < 0:
+            raise ValueError("washed_out_floor must be >= 0.")
 
 
 @dataclass(frozen=True)
@@ -344,6 +356,92 @@ def _detect_white_layers(observed, config=DEFAULT_WHITE_CIRCLE_CONFIG):
     return layers
 
 
+def _snap_white_disc_mask(observed, cx, cy, radius, alpha):
+    """Snap the ~2px disc boundary to pixels that actually carry the white layer."""
+    height, width = observed.shape[:2]
+    yy, xx = np.mgrid[0:height, 0:width]
+    dx = xx - cx
+    dy = yy - cy
+    dist = np.hypot(dx, dy)
+    r_eff = max(0.5, radius - 0.35)
+
+    mask = dist < (r_eff - 1.1)
+    rim = (dist >= (r_eff - 1.1)) & (dist <= (r_eff + 1.2))
+    if not rim.any():
+        return mask
+
+    ry, rx = np.nonzero(rim)
+    r_dist = np.maximum(dist[ry, rx], 1e-6)
+    ux = dx[ry, rx] / r_dist
+    uy = dy[ry, rx] / r_dist
+    raw_out_x = cx + (r_eff + 2.0) * ux
+    raw_out_y = cy + (r_eff + 2.0) * uy
+    out_x = np.clip(np.rint(raw_out_x).astype(int), 0, width - 1)
+    out_y = np.clip(np.rint(raw_out_y).astype(int), 0, height - 1)
+
+    obs_f = observed.astype(np.float32)
+    p_val = obs_f[ry, rx]
+    out_val = obs_f[out_y, out_x]
+    pred_in = (1.0 - alpha) * out_val + 255.0 * alpha
+    err_in = np.mean(np.abs(p_val - pred_in), axis=1)
+    err_out = np.mean(np.abs(p_val - out_val), axis=1)
+    in_expected = (err_in + 1.5 < err_out) & (np.mean(p_val - out_val, axis=1) > 2.0)
+    oob = (raw_out_x < 0) | (raw_out_x > width - 1) | (raw_out_y < 0) | (raw_out_y > height - 1)
+    mask[ry, rx] = np.where(oob, dist[ry, rx] <= r_eff, in_expected)
+    return mask
+
+
+def _select_white_layers(sample, cfg):
+    """Select concentric glare pairs, plus secondary or washed-out discs."""
+    sh, sw = sample.shape[:2]
+    side = min(sh, sw)
+    p5_min = float(np.percentile(sample.min(axis=2), 5))
+    washed_out = cfg.washed_out_floor < 256.0 and p5_min >= cfg.washed_out_floor
+
+    if not cfg.allow_secondary_discs and not washed_out:
+        all_layers = _detect_white_layers(sample, config=cfg)
+    else:
+        min_peak = (
+            min(cfg.min_group_peak_fraction, 0.25)
+            if washed_out else cfg.min_group_peak_fraction
+        )
+        cfg_detect = replace(cfg, require_concentric_pair=False, min_group_peak_fraction=min_peak)
+        all_layers = _detect_white_layers(sample, config=cfg_detect)
+
+    qualified = [
+        row for row in all_layers
+        if np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1) >= cfg.min_certainty
+    ]
+    concentric = [
+        row for row in qualified if any(
+            other is not row
+            and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy']) <= max(2, side * 0.06)
+            and abs(row['radius'] - other['radius']) > 1.5
+            and max(row['radius'], other['radius']) >= side * 0.18
+            for other in qualified
+        )
+    ]
+    if concentric:
+        layers = list(concentric)
+        if cfg.allow_secondary_discs:
+            chosen_ids = {id(row) for row in layers}
+            for row in all_layers:
+                if id(row) not in chosen_ids and row['fraction'] >= 0.45 and row['support'] >= 35:
+                    layers.append(row)
+    elif not cfg.require_concentric_pair:
+        layers = qualified
+    elif washed_out:
+        layers = [
+            row for row in all_layers
+            if row['radius'] >= side * 0.22
+            and row['support'] >= 20
+            and row['fraction'] >= max(cfg.min_boundary_fraction, 0.25)
+        ]
+    else:
+        layers = []
+    return layers, washed_out
+
+
 def remove_white_circles(observed, *, config=None, **overrides):
     """Reverse supported white layers in a BGR uint8 image, without resizing.
 
@@ -358,65 +456,68 @@ def remove_white_circles(observed, *, config=None, **overrides):
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
-    qualified = [row for row in _detect_white_layers(sample, config=cfg)
-                 if np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1) >= cfg.min_certainty]
-    if cfg.require_concentric_pair:
-        layers = [row for row in qualified if any(
-            other is not row
-            and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy'])
-            <= max(2, min(sample.shape[:2]) * 0.06)
-            and abs(row['radius'] - other['radius']) > 1.5
-            for other in qualified
-        )]
-    else:
-        layers = qualified
+    layers, washed_out = _select_white_layers(sample, cfg)
     if not layers:
         return observed.copy()
 
-    out = observed.copy()
     T = np.ones((height, width), np.float32)
     confidence = np.zeros((height, width), np.float32)
     union = np.zeros((height, width), bool)
-    certainties = []
     for row in layers:
         certainty = float(np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1))
-        mask = np.zeros((height, width), np.uint8)
-        cv2.circle(mask, (round(row['cx'] / scale), round(row['cy'] / scale)),
-                   round(row['radius'] / scale), 1, -1)
-        selected = mask > 0
-        alpha = row['alpha']
-        T[selected] *= 1 - alpha
+        if washed_out and row['support'] >= 20 and row['fraction'] >= 0.25:
+            certainty = max(certainty, 0.65)
+        if cfg.snap_rim_mask:
+            selected = _snap_white_disc_mask(
+                observed, row['cx'] / scale, row['cy'] / scale,
+                row['radius'] / scale, row['alpha'],
+            )
+        else:
+            mask = np.zeros((height, width), np.uint8)
+            cv2.circle(mask, (round(row['cx'] / scale), round(row['cy'] / scale)),
+                       round(row['radius'] / scale), 1, -1)
+            selected = mask > 0
+        T[selected] *= 1 - row['alpha']
         confidence[selected] = np.maximum(confidence[selected], certainty)
         union |= selected
-        certainties.append(certainty)
 
-    # A shared white veil is estimated only after supported circles are found.
-    min_layers_for_veil = 2 if cfg.require_concentric_pair else 1
-    if len(layers) >= min_layers_for_veil and (~union).sum() >= max(5, height * width * 0.01):
-        floor = float(np.percentile(observed.min(axis=2)[~union], 5))
-        if cfg.min_veil_floor <= floor < cfg.max_veil_floor:
-            T *= 1 - floor / 255
-            confidence[~union] = float(np.mean(certainties))
-    # White layers: observed = T * original + 255 * (1 - T).
+    # Stage A — white layers: observed = T * original + 255 * (1 - T).
     T = np.maximum(T, 1.0 / cfg.max_inverse_gain)
     alpha = 1 - T
     selected = alpha > 1e-4
-    observed = observed.astype(np.float32)
+    obs = observed.astype(np.float32)
     damping = 1.0
     for _ in range(10):
-        T = 1 - alpha * damping
-        restored = (observed - 255 * (1 - T[..., None])) / T[..., None]
+        T_d = 1 - alpha * damping
+        restored = (obs - 255 * (1 - T_d[..., None])) / T_d[..., None]
         risk = float(np.mean(np.any(restored[selected] < cfg.underflow_floor, axis=1))) if selected.any() else 0
         if risk <= cfg.max_underflow_risk:
             break
         damping *= cfg.damping_step
-    T = 1 - alpha * damping
-    restored = np.clip((observed - 255 * (1 - T[..., None])) / T[..., None], 0, 255)
+    T_d = 1 - alpha * damping
+    restored = (obs - 255 * (1 - T_d[..., None])) / T_d[..., None]
+    possible = (
+        np.all(restored >= cfg.underflow_floor, axis=2)
+        if cfg.snap_rim_mask else np.ones((height, width), bool)
+    )
+    restored_clipped = np.clip(restored, 0, 255)
     weight = confidence * damping
-    mask = selected & (weight > 0)
-    out[mask] = np.rint(observed[mask] * (1 - weight[mask, None])
-                        + restored[mask] * weight[mask, None]).astype(np.uint8)
-    return out
+    mask = selected & (weight > 0) & possible
+    out_f = obs.copy()
+    out_f[mask] = obs[mask] * (1 - weight[mask, None]) + restored_clipped[mask] * weight[mask, None]
+
+    # Stage B — optional gentle uniform veil lift after circles (prevents rim step edges).
+    if cfg.enable_global_veil and (~union).sum() >= max(5, height * width * 0.01):
+        floor = float(np.percentile(out_f.min(axis=2), 5))
+        if cfg.min_veil_floor <= floor < cfg.max_veil_floor and floor > cfg.veil_target_black + 15.0:
+            veil_alpha = min(
+                (floor - cfg.veil_target_black) / (255.0 - cfg.veil_target_black),
+                cfg.max_veil_opacity,
+            )
+            T_v = max(1.0 - veil_alpha, 1.0 / cfg.max_inverse_gain)
+            out_f = np.clip((out_f - 255.0 * (1.0 - T_v)) / T_v, 0, 255)
+
+    return np.rint(out_f).astype(np.uint8)
 
 
 def _flat_dark_regions(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
