@@ -18,10 +18,13 @@ from traffic_sign.preprocessing.preprocess import (
     BlackSpotConfig,
     DEFAULT_BLACK_SPOT_CONFIG,
     DEFAULT_WHITE_CIRCLE_CONFIG,
+    DEFAULT_WHITE_DROP_CONFIG,
     WhiteCircleConfig,
+    WhiteDropConfig,
     enhance_dark_sign,
     remove_black_spots,
     remove_white_circles,
+    remove_white_drops,
 )
 
 
@@ -103,12 +106,22 @@ def remove_black_overlays(img_bgr, *, config=None, **overrides):
     return remove_black_spots(img_bgr, config=config, **overrides)
 
 
-# Explain: Runs white-circle removal then black-spot removal at the original
-# resolution before resizing or contrast enhancement alters overlay boundaries.
-def remove_image_overlays(img_bgr, *, white_config=None, black_config=None):
-    """Remove both translucent white circles and dark spots before resize."""
+# Explain: Detects synthetic additive 3x3-blurred bulk white rain/salt drops
+# at native resolution and subtracts their gradient-verified streak template
+# cleanly without dulling HSV saturation. Pass `config` (WhiteDropConfig/dict)
+# or keyword overrides to tune detection without altering hardcoded defaults.
+def remove_white_drop_overlays(img_bgr, *, config=None, **overrides):
+    """Remove bulk additive white rain/salt drops at native resolution."""
+    return remove_white_drops(img_bgr, config=config, **overrides)
+
+
+# Explain: Runs white-circle removal, black-spot removal, and bulk white-drop
+# removal at original resolution before resizing or enhancement alters edges.
+def remove_image_overlays(img_bgr, *, white_config=None, black_config=None, drop_config=None):
+    """Remove white circles, dark spots, and bulk white drops before resize."""
     without_white = remove_white_overlays(img_bgr, config=white_config)
-    return remove_black_overlays(without_white, config=black_config)
+    without_black = remove_black_overlays(without_white, config=black_config)
+    return remove_white_drop_overlays(without_black, config=drop_config)
 
 
 # Explain: Scales every sign crop to a square `(size, size)` image. Uses
@@ -148,10 +161,16 @@ def apply_bilateral(img_bgr):
 #   1) validate_image + to_bgr_uint8
 #   2) remove_image_overlays (white circles + black spots; optionally pass
 #      `white_config` / `black_config` to tune strength)
+# Explain: Main entry point for the whole team. Takes any supported image
+# array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
+# swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
+#   1) validate_image + to_bgr_uint8
+#   2) remove_image_overlays (white circles + black spots + bulk white drops;
+#      optionally pass `white_config` / `black_config` / `drop_config`)
 #   3) optionally enhance_dark_sign (conditional black-anchored LAB-L stretch + gamma)
 #   4) resize_image (square 128x128 by default)
 #   5) apply_clahe (local lightness contrast recovery)
-#   6) apply_bilateral (edge-preserving denoising)
+#   6) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
     img_bgr,
@@ -161,6 +180,7 @@ def preprocess_pipeline(
     input_format="bgr",
     white_config=None,
     black_config=None,
+    drop_config=None,
     enhance_dark=False,
     dark_gamma=0.80,
     dark_clip_limit=0.0,
@@ -171,7 +191,12 @@ def preprocess_pipeline(
     validate_image(img_bgr, size=size)
     out = to_bgr_uint8(img_bgr, input_format=input_format)
     if clean_overlays:
-        out = remove_image_overlays(out, white_config=white_config, black_config=black_config)
+        out = remove_image_overlays(
+            out,
+            white_config=white_config,
+            black_config=black_config,
+            drop_config=drop_config,
+        )
     if enhance_dark:
         out = enhance_dark_sign(
             out,
@@ -189,12 +214,15 @@ def preprocess_pipeline(
 __all__ = [
     "WhiteCircleConfig",
     "BlackSpotConfig",
+    "WhiteDropConfig",
     "DEFAULT_WHITE_CIRCLE_CONFIG",
     "DEFAULT_BLACK_SPOT_CONFIG",
+    "DEFAULT_WHITE_DROP_CONFIG",
     "preprocess_pipeline",
     "to_bgr_uint8",
     "remove_white_overlays",
     "remove_black_overlays",
+    "remove_white_drop_overlays",
     "remove_image_overlays",
     "enhance_dark_sign",
     "resize_image",
