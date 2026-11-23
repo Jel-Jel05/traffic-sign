@@ -21,6 +21,7 @@ from traffic_sign.preprocessing.preprocess import (
     DEFAULT_WHITE_DROP_CONFIG,
     WhiteCircleConfig,
     WhiteDropConfig,
+    _apply_lab_lightness_preserving_color,
     enhance_dark_sign,
     remove_black_spots,
     remove_white_circles,
@@ -138,13 +139,13 @@ def resize_image(img_bgr, size=IMG_SIZE):
 
 
 # Explain: Converts BGR to LAB and applies 4x4 tiled CLAHE on the lightness (L)
-# channel only. This rescues faint digits in dark or glare-washed crops while
-# leaving hue and color channels intact for downstream red/blue features.
+# channel only, then transfers brightened luminance via RGB ratio scaling so dark
+# red/blue signs do not become washed out.
 def apply_clahe(img_bgr):
-    """Enhance local lightness contrast using LAB-L CLAHE without shifting hues."""
+    """Enhance local lightness contrast using LAB-L CLAHE without washing out colors."""
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    lab[:, :, 0] = _clahe().apply(lab[:, :, 0])
-    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    new_l = _clahe().apply(lab[:, :, 0])
+    return _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=3.0)
 
 
 # Explain: Applies an edge-preserving bilateral filter (d=5, sigmaColor=25,
@@ -159,17 +160,11 @@ def apply_bilateral(img_bgr):
 # array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
 # swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
 #   1) validate_image + to_bgr_uint8
-#   2) remove_image_overlays (white circles + black spots; optionally pass
-#      `white_config` / `black_config` to tune strength)
-# Explain: Main entry point for the whole team. Takes any supported image
-# array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
-# swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
-#   1) validate_image + to_bgr_uint8
 #   2) remove_image_overlays (white circles + black spots + bulk white drops;
 #      optionally pass `white_config` / `black_config` / `drop_config`)
-#   3) optionally enhance_dark_sign (conditional black-anchored LAB-L stretch + gamma)
+#   3) optionally enhance_dark_sign (color-preserving LAB-L stretch + gamma)
 #   4) resize_image (square 128x128 by default)
-#   5) apply_clahe (local lightness contrast recovery)
+#   5) apply_clahe (color-preserving local lightness contrast recovery)
 #   6) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
