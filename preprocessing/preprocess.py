@@ -1249,9 +1249,9 @@ def remove_black_spots(observed, *, config=None, **overrides):
 
 @lru_cache(maxsize=1)
 def _drop_kernel_bank():
-    """Precompute blurred additive LINE_4 streak/drop kernels for dy=3..9, dx=-6..6."""
+    """Precompute blurred additive LINE_4 streak/drop kernels for dy in (5, 4, 6), dx in -6..6."""
     bank = {}
-    for dy in range(3, 10):
+    for dy in (5, 4, 6):
         for dx in range(-6, 7):
             pad = 2
             mask = np.zeros((dy + 2 * pad + 1, abs(dx) + 2 * pad + 1), np.float32)
@@ -1270,7 +1270,13 @@ def _drop_kernel_bank():
             dk = np.concatenate([dy_k[m_y], dx_k[m_x]])
             k_zm = kernel - kernel.mean()
             k_norm = k_zm / (float(np.linalg.norm(k_zm)) + 1e-6)
-            bank[(dx, dy)] = (kernel, padded, m_y, m_x, dk, k_zm, k_norm)
+            ox = max(0, -dx)
+            line_mask = np.zeros((dy + 1, abs(dx) + 1), np.uint8)
+            cv2.line(line_mask, (ox, 0), (ox + dx, dy), 1, thickness=1, lineType=cv2.LINE_4)
+            ly, lx = np.where(line_mask > 0)
+            line_off = (ly.astype(np.int32), (lx - ox).astype(np.int32))
+            area_w = float(np.sqrt((kernel > 0.05).sum()))
+            bank[(dx, dy)] = (kernel, padded, m_y, m_x, dk, k_zm, k_norm, line_off, area_w)
     return bank
 
 
@@ -1363,12 +1369,208 @@ def _fit_white_drop(img_f, y, x, entry, amp_range, min_inlier, max_ratio):
     return dict(y=y, x=x, A=amplitude, score=score, energy=energy_explained, inlier=inlier_frac)
 
 
+def _blur3_roi(mask, ry0, ry1, rx0, rx1):
+    """Compute bit-exact 3x3 box blur with BORDER_REFLECT_101 on `mask[ry0:ry1, rx0:rx1]`."""
+    h, w = mask.shape
+    iy0, iy1 = max(0, ry0 - 1), min(h, ry1 + 1)
+    ix0, ix1 = max(0, rx0 - 1), min(w, rx1 + 1)
+    sub = mask[iy0:iy1, ix0:ix1]
+    top = 1 if ry0 == 0 else 0
+    bot = 1 if ry1 == h else 0
+    left = 1 if rx0 == 0 else 0
+    right = 1 if rx1 == w else 0
+    if top or bot or left or right:
+        sub = cv2.copyMakeBorder(sub, top, bot, left, right, cv2.BORDER_REFLECT_101)
+    return cv2.blur(sub, (3, 3))[1:-1, 1:-1]
+
+
+def _fit_incremental_drop(
+    cur_f,
+    mask,
+    cur_blur,
+    x0,
+    y0,
+    line_off,
+    amp_bounds,
+    amp_fixed,
+    min_inlier,
+    max_ratio,
+    *,
+    min_pairs=6,
+    min_underflow=-10.0,
+    allow_fixed_fallback=False,
+    res_p=None,
+    min_res_ratio=0.0,
+):
+    """Verify and score adding one logical-OR LINE_4 drop at `(x0, y0)` against `cur_f`."""
+    h, w = cur_f.shape[:2]
+    ly, lx = line_off
+    py = y0 + ly
+    px = x0 + lx
+    inb = (py >= 0) & (py < h) & (px >= 0) & (px < w)
+    if not np.any(inb):
+        return None
+    py, px = py[inb], px[inb]
+    new_mask = mask[py, px] == 0.0
+    if not np.any(new_mask):
+        return None
+    ry0 = max(0, int(py.min()) - 2)
+    ry1 = min(h, int(py.max()) + 3)
+    rx0 = max(0, int(px.min()) - 2)
+    rx1 = min(w, int(px.max()) + 3)
+    if ry1 - ry0 < 2 or rx1 - rx0 < 2:
+        return None
+    py_new, px_new = py[new_mask], px[new_mask]
+    mask[py_new, px_new] = 1.0
+    b_new = _blur3_roi(mask, ry0, ry1, rx0, rx1)
+    mask[py_new, px_new] = 0.0
+    dk_map = b_new - cur_blur[ry0:ry1, rx0:rx1]
+    if dk_map.max() < 0.15:
+        return None
+
+    patch = cur_f[ry0:ry1, rx0:rx1]
+    dy_k = dk_map[1:, :] - dk_map[:-1, :]
+    dx_k = dk_map[:, 1:] - dk_map[:, :-1]
+    my = np.abs(dy_k) > 0.05
+    mx = np.abs(dx_k) > 0.05
+    dk = np.concatenate([dy_k[my], dx_k[mx]])
+    if len(dk) < min_pairs:
+        return None
+
+    dy_im = patch[1:, :, :] - patch[:-1, :, :]
+    dx_im = patch[:, 1:, :] - patch[:, :-1, :]
+    dim = np.concatenate([dy_im[my], dx_im[mx]], axis=0)
+    hi = np.concatenate([
+        np.maximum(patch[1:, :, :], patch[:-1, :, :]).max(axis=2)[my],
+        np.maximum(patch[:, 1:, :], patch[:, :-1, :]).max(axis=2)[mx],
+    ])
+    unc = hi < 214.0
+    n_unc = int(unc.sum())
+    if n_unc < min_pairs:
+        unc = hi < 250.0
+        n_unc = int(unc.sum())
+        if n_unc < min_pairs:
+            return None
+
+    dk_u = dk[unc]
+    dim_u = dim[unc]
+    a_est = float(np.median(dim_u / dk_u[:, None]))
+    if amp_bounds[0] <= a_est <= amp_bounds[1]:
+        a_use = a_est
+    elif allow_fixed_fallback and amp_fixed is not None:
+        a_use = amp_fixed
+    else:
+        return None
+
+    err_b = float(np.abs(dim_u).mean())
+    if err_b < 8.0:
+        return None
+    resid = np.abs(dim_u - a_use * dk_u[:, None])
+    err_a = float(resid.mean())
+    ratio = err_a / err_b
+    if ratio > max_ratio:
+        return None
+    inl = float((resid.max(axis=1) <= max(6.5, a_use * 0.055)).mean())
+    if inl < min_inlier:
+        return None
+
+    active = dk_map > 0.05
+    rest = patch[active] - a_use * dk_map[active, None]
+    if float(rest.min()) < min_underflow or float((rest < -4.0).mean()) > 0.04:
+        return None
+
+    if min_res_ratio > 0.0 and res_p is not None:
+        core = dk_map >= 0.22
+        if np.any(core):
+            exp_mean = float((a_use * dk_map[core]).mean())
+            obs_mean = float(res_p[ry0:ry1, rx0:rx1][core].mean())
+            if obs_mean < min_res_ratio * exp_mean:
+                return None
+
+    return dict(
+        x0=x0, y0=y0, A=a_use, score=inl * (1.0 - ratio), energy=(err_b - err_a) * n_unc,
+        inl=inl, py_new=py_new, px_new=px_new, dk_map=dk_map, roi=(ry0, ry1, rx0, rx1),
+    )
+
+
+def _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, keys, ncc_thr, max_k, cfg):
+    """Score candidate streak kernels via normalized cross-correlation and gradient verification."""
+    k_cands = []
+    for key in keys:
+        entry = bank[key]
+        kernel, area_w = entry[0], entry[8]
+        kh, kw = kernel.shape
+        if kh > res_pad.shape[0] or kw > res_pad.shape[1]:
+            continue
+        ncc = cv2.matchTemplate(res_pad, kernel, cv2.TM_CCOEFF_NORMED)
+        center_res = res_dil[kh // 2:kh // 2 + ncc.shape[0], kw // 2:kw // 2 + ncc.shape[1]]
+        valid = (ncc >= ncc_thr) & (center_res >= 34.0)
+        if not np.any(valid):
+            continue
+        ndil = cv2.dilate(ncc, np.ones((5, 5), np.uint8))
+        py, px = np.where(valid & (ncc == ndil))
+        if len(py) < cfg.min_drops:
+            continue
+        vals = ncc[py, px]
+        top_n = min(12, len(vals))
+        top_idx = np.argpartition(-vals, top_n - 1)[:top_n]
+        k_cands.append((
+            float(vals[top_idx].sum()) * area_w,
+            key,
+            py[top_idx] - pad_s1,
+            px[top_idx] - pad_s1,
+            vals[top_idx],
+        ))
+    k_cands.sort(key=lambda item: -item[0])
+
+    amp_bounds = (cfg.min_amplitude, cfg.max_amplitude)
+    best_template = None
+    for _, key, cand_y, cand_x, cand_v in k_cands[:max_k]:
+        entry7 = bank[key][:7]
+        order = np.argsort(-cand_v)
+        hits = []
+        used = []
+        n_rem = len(order)
+        for ii in order:
+            if len(hits) + n_rem < cfg.min_drops:
+                break
+            n_rem -= 1
+            y0_c, x0_c = int(cand_y[ii]), int(cand_x[ii])
+            best_loc = None
+            for oy in (0, -1, 1):
+                for ox in (0, -1, 1):
+                    fit = _fit_white_drop(
+                        img_f, y0_c + oy, x0_c + ox, entry7,
+                        amp_bounds, cfg.detect_min_inlier, cfg.detect_max_error_ratio,
+                    )
+                    if fit and (best_loc is None or fit["energy"] > best_loc["energy"]):
+                        best_loc = fit
+                if best_loc and best_loc["inlier"] >= 0.90:
+                    break
+            if best_loc and all(abs(best_loc["y"] - u["y"]) + abs(best_loc["x"] - u["x"]) > 3 for u in used):
+                hits.append(best_loc)
+                used.append(best_loc)
+        if len(hits) >= cfg.min_drops:
+            amplitudes = np.array([f["A"] for f in hits])
+            amp_med = float(np.median(amplitudes))
+            cons = [f for f in hits if abs(f["A"] - amp_med) <= cfg.amplitude_tolerance]
+            if len(cons) >= cfg.min_drops:
+                tot_e = sum(f["energy"] for f in cons)
+                tot_s = sum(f["score"] for f in cons)
+                mean_inl = float(np.mean([f["inlier"] for f in cons]))
+                cand = (tot_e * (0.5 + 0.5 * mean_inl), len(cons), tot_s, key, amp_med)
+                if best_template is None or cand[0] > best_template[0]:
+                    best_template = cand
+    return best_template
+
+
 def remove_white_drops(observed, *, config=None, **overrides):
     """Subtract synthetic additive 3x3-blurred bulk white rain/salt drops at native resolution.
 
     Uses `WhiteDropConfig` settings (or keyword overrides) to lock onto the shared
-    streak template across multiple verified drops before iteratively subtracting
-    matching drops without degrading HSV saturation. The input is never modified.
+    streak template across multiple verified drops, then reconstructs the exact
+    logical-OR blurred rain mask with `BORDER_REFLECT_101` before subtracting.
+    The input is never modified.
     """
     cfg = _resolve_config(config, DEFAULT_WHITE_DROP_CONFIG, overrides)
     h, w = observed.shape[:2]
@@ -1376,89 +1578,19 @@ def remove_white_drops(observed, *, config=None, **overrides):
         return observed.copy()
     img_f = observed.astype(np.float32)
     res = _estimate_drop_residual(img_f)
-    if int((res > 18.0).sum()) < 10:
+    if int((res > 18.0).sum()) < 10 or float(res.max()) < 28.0:
         return observed.copy()
-
-    n_c, lbl, st, cent = cv2.connectedComponentsWithStats((res >= 26.0).astype(np.uint8), connectivity=8)
-    blob_centers = []
-    for c in range(1, n_c):
-        bw, bh = int(st[c, cv2.CC_STAT_WIDTH]), int(st[c, cv2.CC_STAT_HEIGHT])
-        area = int(st[c, cv2.CC_STAT_AREA])
-        if 4 <= area <= 120 and max(bw, bh) <= 18:
-            cx, cy = int(round(cent[c, 0])), int(round(cent[c, 1]))
-            peak_v = float(res[lbl == c].max())
-            if peak_v <= 165.0:
-                blob_centers.append((peak_v, cy, cx))
-
-    dil = cv2.dilate(res, np.ones((5, 5), np.uint8))
-    py_arr, px_arr = np.where((res >= 30.0) & (res <= 148.0) & (res == dil))
-    seen_pts = {(cy, cx) for _, cy, cx in blob_centers}
-    for py, px in zip(py_arr, px_arr):
-        pt = (int(py), int(px))
-        if all(abs(pt[0] - qy) + abs(pt[1] - qx) > 2 for qy, qx in seen_pts):
-            blob_centers.append((float(res[pt]), pt[0], pt[1]))
-            seen_pts.add(pt)
-
-    if len(blob_centers) < cfg.min_drops:
-        return observed.copy()
-
-    b66 = sorted(blob_centers, key=lambda item: abs(item[0] - 66.0))[:14]
-    b108 = sorted(blob_centers, key=lambda item: abs(item[0] - 108.0))[:14]
-    top_peaks = list(dict.fromkeys([(cy, cx) for _, cy, cx in b66 + b108]))[:28]
 
     bank = _drop_kernel_bank()
-    res_pad = cv2.copyMakeBorder(res, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=0.0)
-    min_pre_hits = min(2, cfg.min_drops)
-    k_scores = []
-    for key, (kernel, _, _, _, _, _, k_norm) in bank.items():
-        kh, kw = kernel.shape
-        cy_k, cx_k = kh // 2, kw // 2
-        s_acc = 0.0
-        n_pos = 0
-        for py, px in top_peaks:
-            r0 = py + 8 - cy_k
-            c0 = px + 8 - cx_k
-            patch = res_pad[r0:r0 + kh, c0:c0 + kw]
-            pn = patch - patch.mean()
-            nrm = float(np.linalg.norm(pn))
-            if nrm > 1e-3:
-                corr_val = float(np.sum(pn * k_norm) / nrm)
-                if corr_val > 0.52:
-                    s_acc += corr_val
-                    n_pos += 1
-        if n_pos >= min_pre_hits:
-            k_scores.append((s_acc, key))
-    k_scores.sort(key=lambda item: -item[0])
+    pad_s1 = 4
+    res_pad = cv2.copyMakeBorder(res, pad_s1, pad_s1, pad_s1, pad_s1, cv2.BORDER_CONSTANT, value=0.0)
+    res_dil = cv2.dilate(res_pad, np.ones((5, 5), np.uint8))
 
-    amp_bounds = (cfg.min_amplitude, cfg.max_amplitude)
-    best_template = None
-    for _, key in k_scores[:24]:
-        entry = bank[key]
-        kh, kw = entry[0].shape
-        cy_k, cx_k = kh // 2, kw // 2
-        hits = []
-        for py, px in top_peaks:
-            best_local = None
-            for oy in (-1, 0, 1):
-                for ox in (-1, 0, 1):
-                    fit = _fit_white_drop(
-                        img_f, py - cy_k + oy, px - cx_k + ox, entry,
-                        amp_bounds, cfg.detect_min_inlier, cfg.detect_max_error_ratio,
-                    )
-                    if fit and (best_local is None or fit['energy'] > best_local['energy']):
-                        best_local = fit
-            if best_local:
-                hits.append(best_local)
-        if len(hits) >= cfg.min_drops:
-            amplitudes = np.array([f['A'] for f in hits])
-            amp_med = float(np.median(amplitudes))
-            consistent = [f for f in hits if abs(f['A'] - amp_med) <= cfg.amplitude_tolerance]
-            if len(consistent) >= cfg.min_drops:
-                tot_energy = sum(f['energy'] for f in consistent)
-                tot_score = sum(f['score'] for f in consistent)
-                cand = (tot_energy, len(consistent), tot_score, key, amp_med)
-                if best_template is None or cand[0] > best_template[0]:
-                    best_template = cand
+    keys_dy5 = [(dx, 5) for dx in range(-6, 7)]
+    best_template = _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, keys_dy5, 0.58, 8, cfg)
+    if best_template is None:
+        keys_alt = [(dx, dy) for dy in (4, 6) for dx in range(-6, 7)]
+        best_template = _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, keys_alt, 0.65, 5, cfg)
 
     if best_template is None:
         return observed.copy()
@@ -1467,54 +1599,120 @@ def remove_white_drops(observed, *, config=None, **overrides):
     if n_hits < cfg.min_drops or (n_hits == 2 and tot_score < cfg.min_pair_score):
         return observed.copy()
 
+    dx, dy = best_key
     entry = bank[best_key]
-    kernel, _, _, _, _, k_zm, _ = entry
+    kernel, k_zm, line_off = entry[0], entry[5], entry[7]
     kh, kw = kernel.shape
-    pad_y, pad_x = kh // 2 + 1, kw // 2 + 1
-    out_f = img_f.copy()
+    pad_y, pad_x = kh, kw
+    x_shift = 1 + max(0, -dx)
+    y_shift = 1
+
+    mask = np.zeros((h, w), np.float32)
+    cur_blur = np.zeros((h, w), np.float32)
+    cur_f = img_f.copy()
     peel_bounds = (amp_med - cfg.peel_amplitude_tolerance, amp_med + cfg.peel_amplitude_tolerance)
-    for _pass in range(cfg.max_passes):
-        res_p = _estimate_drop_residual(out_f)
-        if int((res_p > 15.0).sum()) < 6:
+    tight_bounds = (amp_med - cfg.amplitude_tolerance, amp_med + cfg.amplitude_tolerance)
+
+    def _apply_drop(fit):
+        ry0, ry1, rx0, rx1 = fit["roi"]
+        cur_f[ry0:ry1, rx0:rx1] = np.clip(
+            cur_f[ry0:ry1, rx0:rx1] - fit["A"] * fit["dk_map"][:, :, None], 0.0, 255.0
+        )
+        mask[fit["py_new"], fit["px_new"]] = 1.0
+        cur_blur[ry0:ry1, rx0:rx1] = _blur3_roi(mask, ry0, ry1, rx0, rx1)
+
+    for _round in range(3):
+        for _pass in range(cfg.max_passes + 2):
+            res_p = _estimate_drop_residual(cur_f)
+            if int((res_p > 15.0).sum()) < 6 or float(res_p.max()) < 22.0:
+                break
+            res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
+            corr = cv2.matchTemplate(res_b, k_zm, cv2.TM_CCORR)
+            cdil = cv2.dilate(corr, np.ones((5, 5), np.uint8))
+            cand_y, cand_x = np.where((corr == cdil) & (corr > 12.0))
+            if len(cand_y) == 0:
+                break
+            order = np.argsort(-corr[cand_y, cand_x])
+            applied = 0
+            for idx in order:
+                fy = int(cand_y[idx]) - pad_y
+                fx = int(cand_x[idx]) - pad_x
+                ry0_c, ry1_c = max(0, fy), min(h, fy + kh)
+                rx0_c, rx1_c = max(0, fx), min(w, fx + kw)
+                if ry1_c <= ry0_c or rx1_c <= rx0_c or float(res_p[ry0_c:ry1_c, rx0_c:rx1_c].max()) < 22.0:
+                    continue
+                x0_base = fx + x_shift
+                y0_base = fy + y_shift
+                best_f = None
+                for oy in (0, -1, 1):
+                    for ox in (0, -1, 1):
+                        fit = _fit_incremental_drop(
+                            cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                            peel_bounds, amp_med, cfg.peel_min_inlier, cfg.peel_max_error_ratio,
+                            min_pairs=6, allow_fixed_fallback=False,
+                        )
+                        if fit and (best_f is None or fit["score"] > best_f["score"]):
+                            best_f = fit
+                    if best_f and best_f["inl"] >= 0.92:
+                        break
+                if best_f is not None:
+                    _apply_drop(best_f)
+                    applied += 1
+            if applied == 0:
+                break
+
+        res_p = _estimate_drop_residual(cur_f)
+        if float(res_p.max()) < 24.0:
             break
         res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
         corr = cv2.matchTemplate(res_b, k_zm, cv2.TM_CCORR)
         cdil = cv2.dilate(corr, np.ones((5, 5), np.uint8))
-        cand_y, cand_x = np.where((corr == cdil) & (corr > 10.0))
-        if len(cand_y) == 0:
+        cand_y, cand_x = np.where((corr == cdil) & (corr > 6.0))
+        unlocked = 0
+        if len(cand_y) > 0:
+            order = np.argsort(-corr[cand_y, cand_x])
+            for idx in order:
+                fy = int(cand_y[idx]) - pad_y
+                fx = int(cand_x[idx]) - pad_x
+                ry0_c, ry1_c = max(0, fy), min(h, fy + kh)
+                rx0_c, rx1_c = max(0, fx), min(w, fx + kw)
+                if ry1_c <= ry0_c or rx1_c <= rx0_c:
+                    continue
+                roi_pk = float(res_p[ry0_c:ry1_c, rx0_c:rx1_c].max())
+                if roi_pk < 24.0:
+                    continue
+                x0_base = fx + x_shift
+                y0_base = fy + y_shift
+                is_border = fy <= 2 or fy + kh >= h - 2 or fx <= 2 or fx + kw >= w - 2
+                best_f = None
+                if roi_pk >= 75.0:
+                    for oy in (0, -1, 1):
+                        for ox in (0, -1, 1):
+                            fit = _fit_incremental_drop(
+                                cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                                tight_bounds, amp_med, 0.38, 0.38,
+                                min_pairs=8, min_underflow=-5.0, allow_fixed_fallback=(roi_pk >= 115.0),
+                                res_p=res_p, min_res_ratio=0.55,
+                            )
+                            if fit and (best_f is None or fit["energy"] > best_f["energy"]):
+                                best_f = fit
+                if best_f is None and is_border:
+                    for oy in (0, -1, 1, -2, 2):
+                        for ox in (0, -1, 1, -2, 2):
+                            fit = _fit_incremental_drop(
+                                cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                                peel_bounds, amp_med, 0.68, 0.36,
+                                min_pairs=4, min_underflow=-8.0, allow_fixed_fallback=True,
+                            )
+                            if fit and (best_f is None or fit["energy"] > best_f["energy"]):
+                                best_f = fit
+                if best_f is not None:
+                    _apply_drop(best_f)
+                    unlocked += 1
+        if unlocked == 0:
             break
-        order = np.argsort(-corr[cand_y, cand_x])
-        applied = 0
-        used = np.zeros((h, w), bool)
-        for idx in order:
-            y = int(cand_y[idx]) - pad_y
-            x = int(cand_x[idx]) - pad_x
-            best_f = None
-            for oy in (-1, 0, 1):
-                for ox in (-1, 0, 1):
-                    fit = _fit_white_drop(
-                        out_f, y + oy, x + ox, entry,
-                        peel_bounds, cfg.peel_min_inlier, cfg.peel_max_error_ratio,
-                    )
-                    if fit and (best_f is None or fit['score'] > best_f['score']):
-                        best_f = fit
-            if best_f is None:
-                continue
-            fy, fx, amp = best_f['y'], best_f['x'], best_f['A']
-            cy0, cx0 = max(0, fy), max(0, fx)
-            cy1, cx1 = min(h, fy + kh), min(w, fx + kw)
-            kc = kernel[cy0 - fy:cy1 - fy, cx0 - fx:cx1 - fx]
-            sub_mask = kc > 0.25
-            if np.any(used[cy0:cy1, cx0:cx1][sub_mask]):
-                continue
-            out_f[cy0:cy1, cx0:cx1] = np.clip(
-                out_f[cy0:cy1, cx0:cx1] - amp * kc[:, :, None], 0.0, 255.0,
-            )
-            used[cy0:cy1, cx0:cx1] |= sub_mask
-            applied += 1
-        if applied == 0:
-            break
-    return np.rint(out_f).astype(np.uint8)
+
+    return np.rint(cur_f).astype(np.uint8)
 
 
 def remove_overlays(observed, *, white_config=None, black_config=None, drop_config=None):
