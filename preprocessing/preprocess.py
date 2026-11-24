@@ -124,6 +124,7 @@ class WhiteDropConfig:
     amplitude_tolerance: float = 18.0  # Max amplitude spread across drops in Stage 1
     peel_amplitude_tolerance: float = 24.0  # Max amplitude spread during Stage 2 peeling
     max_passes: int = 4  # Iterative peeling passes (handles overlapping drops)
+    restore_brightness_factor: float = 0.85  # Undo RandomRain global dim when confirmed drops peeled (1.0 disables)
 
     def __post_init__(self):
         if self.min_amplitude <= 0 or self.max_amplitude <= self.min_amplitude:
@@ -132,6 +133,8 @@ class WhiteDropConfig:
             raise ValueError("min_drops must be >= 1.")
         if self.max_passes < 1:
             raise ValueError("max_passes must be >= 1.")
+        if not (0.5 <= self.restore_brightness_factor <= 1.0):
+            raise ValueError("restore_brightness_factor must be in [0.5, 1.0].")
 
 
 DEFAULT_WHITE_DROP_CONFIG = WhiteDropConfig()
@@ -1626,15 +1629,15 @@ def _scan_overlapping_drops(img_f, res, bank, keys, cfg):
     h, w = img_f.shape[:2]
     scored_keys = []
     for key in keys:
-        kernel, k_zm = bank[key][0], bank[key][5]
+        kernel, k_norm = bank[key][0], bank[key][6]
         kh, kw = kernel.shape
         if kh > h + 8 or kw > w + 8:
             continue
         rb = cv2.copyMakeBorder(res, kh, kh, kw, kw, cv2.BORDER_CONSTANT, value=0.0)
-        scored_keys.append((float(cv2.matchTemplate(rb, k_zm, cv2.TM_CCORR).max()), key))
+        scored_keys.append((float(cv2.matchTemplate(rb, k_norm, cv2.TM_CCORR).max()), key))
     scored_keys.sort(key=lambda item: -item[0])
     best_template = None
-    for _, key in scored_keys[:6]:
+    for _, key in scored_keys[:10]:
         hits = _peel_trial_sequence(img_f, bank[key], key[0], cfg)
         if len(hits) < cfg.min_drops:
             continue
@@ -1644,7 +1647,7 @@ def _scan_overlapping_drops(img_f, res, bank, keys, cfg):
             continue
         inls = sorted((f['inl'] for f in cons), reverse=True)
         tot_score = sum(f['score'] for f in cons)
-        if inls[0] >= 0.72 and (inls[1] >= 0.55 or len(cons) >= 3) and tot_score >= 1.15:
+        if inls[0] >= 0.72 and (inls[1] >= 0.55 or (len(cons) >= 3 and inls[1] >= 0.45)) and tot_score >= 1.15:
             rank_val = sum(f['energy'] for f in cons) * (0.5 + 0.5 * float(np.mean(inls)))
             cand = (rank_val, len(cons), tot_score, key, amp_med)
             if best_template is None or cand[0] > best_template[0]:
@@ -1652,15 +1655,18 @@ def _scan_overlapping_drops(img_f, res, bank, keys, cfg):
     return best_template
 
 
-def _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
+def _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=None):
     """Iteratively peel standard isolated or newly exposed logical-OR white drops."""
     h, w = cur_f.shape[:2]
     kernel, k_zm, line_off = entry[0], entry[5], entry[7]
     kh, kw = kernel.shape
     pad_y, pad_x, x_shift, y_shift = kh, kw, 1 + max(0, -dx), 1
     peel_bounds = (amp_med - cfg.peel_amplitude_tolerance, amp_med + cfg.peel_amplitude_tolerance)
+    total_applied = 0
     for _pass in range(cfg.max_passes + 2):
         res_p = _estimate_drop_residual(cur_f)
+        if orig_res is not None:
+            res_p = np.minimum(res_p, orig_res)
         if int((res_p > 15.0).sum()) < 6 or float(res_p.max()) < 22.0:
             break
         res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
@@ -1689,8 +1695,10 @@ def _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
             if best_f is not None:
                 _apply_incremental_drop(cur_f, mask, cur_blur, best_f)
                 applied += 1
+        total_applied += applied
         if applied == 0:
             break
+    return total_applied
 
 
 def _fit_unlock_roi(cur_f, mask, cur_blur, x0_base, y0_base, line_off, tight_bounds, peel_bounds, amp_med, res_p, roi_pk, near_border):
@@ -1701,17 +1709,21 @@ def _fit_unlock_roi(cur_f, mask, cur_blur, x0_base, y0_base, line_off, tight_bou
             for ox in (0, -1, 1, -2, 2):
                 fit = _fit_incremental_drop(
                     cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
-                    tight_bounds, amp_med, 0.48, 0.62,
+                    tight_bounds, amp_med, 0.48, 0.58,
                     min_pairs=8, min_underflow=-2.0, allow_fixed_fallback=(roi_pk >= 105.0),
                     res_p=res_p, min_res_ratio=0.55,
                 )
+                if fit is not None and fit['score'] < 0.26:
+                    fit = None
                 if fit is None and roi_pk >= 105.0:
                     fit = _fit_incremental_drop(
                         cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
-                        tight_bounds, amp_med, 0.35, 0.48,
+                        tight_bounds, amp_med, 0.38, 0.46,
                         min_pairs=8, min_underflow=0.0, allow_fixed_fallback=True,
                         res_p=res_p, min_res_ratio=0.60,
                     )
+                    if fit is not None and fit['score'] < 0.26:
+                        fit = None
                 if fit and (best_f is None or fit['energy'] > best_f['energy']):
                     best_f = fit
     if best_f is None and near_border:
@@ -1727,7 +1739,7 @@ def _fit_unlock_roi(cur_f, mask, cur_blur, x0_base, y0_base, line_off, tight_bou
     return best_f
 
 
-def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
+def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=None):
     """Run one guarded unlock pass for overlapping double-drops, sign edges, and border clips."""
     h, w = cur_f.shape[:2]
     kernel, k_zm, line_off = entry[0], entry[5], entry[7]
@@ -1736,6 +1748,8 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
     peel_bounds = (amp_med - cfg.peel_amplitude_tolerance, amp_med + cfg.peel_amplitude_tolerance)
     tight_bounds = (amp_med - cfg.amplitude_tolerance, amp_med + cfg.amplitude_tolerance)
     res_p = _estimate_drop_residual(cur_f, k=(13 if min(h, w) >= 64 else 11))
+    if orig_res is not None:
+        res_p = np.minimum(res_p, orig_res)
     if float(res_p.max()) < 24.0:
         return 0
     res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
@@ -1808,10 +1822,15 @@ def remove_white_drops(observed, *, config=None, **overrides):
     mask = np.zeros((h, w), np.float32)
     cur_blur = np.zeros((h, w), np.float32)
     cur_f = img_f.copy()
+    peeled = 0
     for _round in range(6):
-        _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg)
-        if _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg) == 0:
+        peeled += _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=res)
+        unlocked = _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=res)
+        peeled += unlocked
+        if unlocked == 0:
             break
+    if peeled >= cfg.min_drops and int(mask.sum()) >= 10 and cfg.restore_brightness_factor < 1.0:
+        cur_f = np.clip((cur_f + 0.5) / cfg.restore_brightness_factor - 0.5, 0.0, 255.0)
     return np.rint(cur_f).astype(np.uint8)
 
 
@@ -1863,6 +1882,19 @@ def _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=4.5):
     return np.where(brighten[:, :, None], out_mul, out_lab)
 
 
+def _highlight_shoulder_protect(bgr_f, y):
+    """Return near-white protection weight and pastel-neutralized float32 BGR."""
+    min_ch, max_ch = bgr_f.min(axis=2), bgr_f.max(axis=2)
+    chroma = max_ch - min_ch
+    protect = np.clip((y - 234.0) / 14.0, 0.0, 1.0) * np.clip((18.0 - chroma) / 10.0, 0.0, 1.0)
+    pastel = np.clip((y - 242.0) / 8.0, 0.0, 1.0) * np.clip((13.0 - chroma) / 7.0, 0.0, 1.0)
+    if np.any(pastel > 0.0):
+        target_w = np.where(y > 245.0, np.maximum(y, 252.0), y)
+        w = (0.90 * pastel)[:, :, None]
+        bgr_f = bgr_f * (1.0 - w) + target_w[:, :, None] * w
+    return bgr_f, protect
+
+
 def _pull_down_white_veil(bgr_f, y, veil_floor_start, veil_target_black, max_veil_gain):
     """Smoothly pull down elevated white haze/veil floors anchored at 255 highlights."""
     m_y = float(y.mean())
@@ -1874,7 +1906,9 @@ def _pull_down_white_veil(bgr_f, y, veil_floor_start, veil_target_black, max_vei
         raw_gain = min((255.0 - veil_target_black) / max(255.0 - eff_floor, 16.0), max_veil_gain)
         eff_gain = 1.0 + strength * (raw_gain - 1.0)
         if eff_gain > 1.03:
-            bgr_f = np.clip(255.0 - (255.0 - bgr_f) * eff_gain, 0.0, 255.0)
+            bgr_f, protect = _highlight_shoulder_protect(bgr_f, y)
+            pix_gain = 1.0 + (eff_gain - 1.0) * (1.0 - protect)
+            bgr_f = np.clip(255.0 - (255.0 - bgr_f) * pix_gain[:, :, None], 0.0, 255.0)
             y = _luma_rec601(bgr_f)
     return bgr_f, y
 
@@ -1908,8 +1942,11 @@ def _darken_bright_exposure(bgr_f, y, m_y, bright_threshold, max_bright_gamma):
     gamma = float(np.clip(g_est, 1.0, max_bright_gamma))
     if gamma <= 1.03:
         return bgr_f
-    bgr_rgb_g = np.clip(((bgr_f + toe) / (255.0 + toe)) ** gamma * (255.0 + toe) - toe, 0.0, 255.0)
-    y_g = np.clip(((y + toe) / (255.0 + toe)) ** gamma * (255.0 + toe) - toe, 0.0, 255.0)
+    bgr_f, protect = _highlight_shoulder_protect(bgr_f, y)
+    pix_gamma = 1.0 + (gamma - 1.0) * (1.0 - protect)
+    g3 = pix_gamma[:, :, None]
+    bgr_rgb_g = np.clip(((bgr_f + toe) / (255.0 + toe)) ** g3 * (255.0 + toe) - toe, 0.0, 255.0)
+    y_g = np.clip(((y + toe) / (255.0 + toe)) ** pix_gamma * (255.0 + toe) - toe, 0.0, 255.0)
     bgr_y_g = np.clip(bgr_f * ((y_g + 1.0) / (y + 1.0))[:, :, None], 0.0, 255.0)
     return 0.75 * bgr_rgb_g + 0.25 * bgr_y_g
 
