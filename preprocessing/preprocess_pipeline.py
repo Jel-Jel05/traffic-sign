@@ -1,7 +1,7 @@
 """Team preprocessing pipeline: overlay removal -> resize -> CLAHE -> bilateral.
 
 Recommended full pipeline after experimenting:
-    from traffic_sign.preprocessing.preprocess_pipeline import preprocess_pipeline
+    from preprocessing.preprocess_pipeline import preprocess_pipeline
 
     clean_img = preprocess_pipeline(img_bgr)
 
@@ -13,8 +13,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from traffic_sign.common import IMG_SIZE
-from traffic_sign.preprocessing.preprocess import (
+from common import IMG_SIZE
+from preprocessing.preprocess import (
     BlackSpotConfig,
     DEFAULT_BLACK_SPOT_CONFIG,
     DEFAULT_WHITE_CIRCLE_CONFIG,
@@ -22,7 +22,6 @@ from traffic_sign.preprocessing.preprocess import (
     remove_black_spots,
     remove_white_circles,
 )
-
 
 # Reuse one OpenCV CLAHE processor instead of recreating it for every image.
 @lru_cache(maxsize=1)

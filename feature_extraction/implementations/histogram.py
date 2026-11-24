@@ -1,5 +1,5 @@
 import numpy as np
-from traffic_sign.feature_extraction.config import HistConfig
+from feature_extraction.config import HistConfig
 
 
 def hist_features(crop: np.ndarray, cfg: HistConfig, mask: np.ndarray | None = None) -> np.ndarray:

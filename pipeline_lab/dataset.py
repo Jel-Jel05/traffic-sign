@@ -24,7 +24,7 @@ REPO_PARENT = LAB_DIR.parent.parent
 if str(REPO_PARENT) not in sys.path:
     sys.path.insert(0, str(REPO_PARENT))
 
-from traffic_sign.common import CLASS_NAMES  # noqa: E402
+from common import CLASS_NAMES  # noqa: E402
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 MAX_INDEX_FILES = 20000

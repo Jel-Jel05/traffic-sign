@@ -195,7 +195,7 @@ Every catalog entry is a dictionary with this shape:
     "operation": "clahe",                  # implementation-level method name
     "name": 'preprocess(method="clahe")',  # shown in the catalog
     "short_name": "CLAHE",                 # shown in stage cards and flow strip
-    "function": "traffic_sign.preprocessing.preprocess.preprocess",
+    "function": "preprocessing.preprocess.preprocess",
     "description": "...",                  # catalog help text
     "params": [SIZE_PARAM],                # parameter schema, see 4.2
     "accepts": [
@@ -512,7 +512,7 @@ PREPROCESSING.append({
     "operation": "my_standalone",
     "name": "my_standalone()",
     "short_name": "My standalone step",
-    "function": "traffic_sign.preprocessing.my_module.my_standalone",
+    "function": "preprocessing.my_module.my_standalone",
     "description": "...",
     "params": [
         _param("strength", "Strength", "float", 1.0, min=0.0, max=4.0, step=0.1),
@@ -530,7 +530,7 @@ In `_execute_operation()`, place the explicit branch **before** the generic
 
 ```python
 if op["id"] == "preprocess:my_standalone":
-    from traffic_sign.preprocessing.my_module import my_standalone
+    from preprocessing.my_module import my_standalone
     result = my_standalone(
         np.array(data, copy=True),
         strength=float(stage["params"]["strength"]),
@@ -602,7 +602,7 @@ Add to `SEGMENTATION` in `engine.py`:
     "kind": "diagnostic",
     "name": "threshold_segment()",
     "short_name": "Grayscale threshold",
-    "function": "traffic_sign.segmentation.segment.threshold_segment",
+    "function": "segmentation.segment.threshold_segment",
     "description": "Simple grayscale threshold, useful as a baseline mask.",
     "params": [
         _param(
@@ -813,7 +813,7 @@ The field name must match the `EXTRACTORS` key.
 `traffic_sign/feature_extraction/feature_set.py`:
 
 ```python
-from traffic_sign.feature_extraction.implementations.lbp import lbp_features
+from feature_extraction.implementations.lbp import lbp_features
 
 EXTRACTORS = {
     "hist": hist_features,
@@ -838,7 +838,7 @@ So the key and the `FeatureConfig` field must match exactly.
 {
     "id": "lbp",
     "name": "LBP gradient histogram",
-    "function": "traffic_sign.feature_extraction.implementations.lbp.lbp_features",
+    "function": "feature_extraction.implementations.lbp.lbp_features",
     "description": "Histogram of local gradient magnitudes.",
     "default_enabled": False,
     "params": [
@@ -1162,7 +1162,7 @@ Add to `_execute_operation()`:
 ```python
 elif op["category"] == "classification":
     # app.py puts LAB_DIR on sys.path, so the lab modules import top-level.
-    # If you import engine differently, use traffic_sign.pipeline_lab.models.
+    # If you import engine differently, use pipeline_lab.models.
     import models
 
     model_id = str(stage["params"]["model"])
@@ -1336,7 +1336,7 @@ The correct label is already available for dataset runs:
 
 - `app.run_dataset()` calls `dataset.classify_rel(rel)`.
 - `classify_rel()` treats a numeric first path component as a class id when it
-  is in `traffic_sign.common.CLASS_NAMES`.
+  is in `common.CLASS_NAMES`.
 - The result is stored in `manifest.dataset.class_id` and
   `manifest.dataset.class_name`.
 

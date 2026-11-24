@@ -2,11 +2,11 @@
 
 This module deliberately wraps the project's real implementations:
 
-    traffic_sign.preprocessing.preprocess.preprocess
-    traffic_sign.segmentation.segment.*
-    traffic_sign.feature_extraction.feature_set.FeatureSet
-    traffic_sign.feature_extraction.implementations.histogram.hist_features
-    traffic_sign.feature_extraction.implementations.hog.hog_features_with_visualization
+    preprocessing.preprocess.preprocess
+    segmentation.segment.*
+    feature_extraction.feature_set.FeatureSet
+    feature_extraction.implementations.histogram.hist_features
+    feature_extraction.implementations.hog.hog_features_with_visualization
 
 No image-processing algorithm is reimplemented here.  The only code in this
 file is orchestration (input resolution, compatibility checks, artifact
@@ -39,10 +39,10 @@ REPO_PARENT = TRAFFIC_ROOT.parent
 if str(REPO_PARENT) not in sys.path:
     sys.path.insert(0, str(REPO_PARENT))
 
-from traffic_sign.common import IMG_SIZE  # noqa: E402
-from traffic_sign.preprocessing.preprocess import preprocess  # noqa: E402
-from traffic_sign.segmentation import segment as segment_module  # noqa: E402
-from traffic_sign.segmentation.segment import (  # noqa: E402
+from common import IMG_SIZE  # noqa: E402
+from preprocessing.preprocess import preprocess  # noqa: E402
+from segmentation import segment as segment_module  # noqa: E402
+from segmentation.segment import (  # noqa: E402
     COLOR_FLOOR,
     MIN_COLOR_AREA,
     N_SECTORS,
@@ -58,15 +58,15 @@ from traffic_sign.segmentation.segment import (  # noqa: E402
     render_G,
     ring_validity,
 )
-from traffic_sign.feature_extraction.config import (  # noqa: E402
+from feature_extraction.config import (  # noqa: E402
     CROP_SIZE,
     FeatureConfig,
     HistConfig,
     HoGConfig,
 )
-from traffic_sign.feature_extraction.feature_set import FeatureSet  # noqa: E402
-from traffic_sign.feature_extraction.implementations.histogram import hist_features  # noqa: E402
-from traffic_sign.feature_extraction.implementations.hog import (  # noqa: E402
+from feature_extraction.feature_set import FeatureSet  # noqa: E402
+from feature_extraction.implementations.histogram import hist_features  # noqa: E402
+from feature_extraction.implementations.hog import (  # noqa: E402
     hog_features_with_visualization,
 )
 
@@ -434,7 +434,7 @@ PREPROCESSING = [
         "operation": op["method"],
         "name": f"preprocess(method=\"{op['method']}\")",
         "short_name": op["name"],
-        "function": "traffic_sign.preprocessing.preprocess.preprocess",
+        "function": "preprocessing.preprocess.preprocess",
         "description": op["description"],
         "treatment": op["treatment"],
         "params": [SIZE_PARAM],
@@ -456,7 +456,7 @@ SEGMENTATION = [
         "kind": "complete",
         "name": "segment()",
         "short_name": "Complete segmentation",
-        "function": "traffic_sign.segmentation.segment.segment",
+        "function": "segmentation.segment.segment",
         "description": (
             "Complete classical segmentation pipeline. Returns a SegResult containing "
             "G, inner, V, gray_norm, ring_vis, shape, color, confidence, model and img. "
@@ -481,7 +481,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "color_maps()",
         "short_name": "Redness / blueness maps",
-        "function": "traffic_sign.segmentation.segment.color_maps",
+        "function": "segmentation.segment.color_maps",
         "description": "Illumination-robust red and blue chromaticity maps.",
         "params": [],
         "accepts": [
@@ -498,7 +498,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "binarize()",
         "short_name": "Otsu colour mask",
-        "function": "traffic_sign.segmentation.segment.binarize",
+        "function": "segmentation.segment.binarize",
         "description": (
             "Otsu threshold with the implementation's colour floor, followed by "
             "morphological closing and small-component removal."
@@ -527,7 +527,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "boundary_points()",
         "short_name": "Boundary points",
-        "function": "traffic_sign.segmentation.segment.boundary_points",
+        "function": "segmentation.segment.boundary_points",
         "description": "Extract external contour points from a binary mask.",
         "params": [],
         "accepts": [
@@ -543,7 +543,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "fit_circle()",
         "short_name": "RANSAC circle fit",
-        "function": "traffic_sign.segmentation.segment.fit_circle",
+        "function": "segmentation.segment.fit_circle",
         "description": (
             "Robust circle fit (RANSAC + algebraic refinement) with an angular coverage "
             "score. Returns a model or None when no plausible circle exists."
@@ -584,7 +584,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "fit_triangle()",
         "short_name": "RANSAC triangle fit",
-        "function": "traffic_sign.segmentation.segment.fit_triangle",
+        "function": "segmentation.segment.fit_triangle",
         "description": (
             "Multi-line RANSAC plus plausible-triple search for rounded, non-equilateral "
             "triangular signs. Returns a model or None."
@@ -604,7 +604,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "render_G()",
         "short_name": "Render G mask",
-        "function": "traffic_sign.segmentation.segment.render_G",
+        "function": "segmentation.segment.render_G",
         "description": "Render the filled geometric mask from a fitted circle/triangle model.",
         "params": [],
         "accepts": [
@@ -621,7 +621,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "ring_validity()",
         "short_name": "Ring validity",
-        "function": "traffic_sign.segmentation.segment.ring_validity",
+        "function": "segmentation.segment.ring_validity",
         "description": (
             "Per-sector ring trust from border colour coverage and luminance, interpolated "
             "into a per-pixel validity map V."
@@ -644,7 +644,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "local_norm()",
         "short_name": "Local contrast normalisation",
-        "function": "traffic_sign.segmentation.segment.local_norm",
+        "function": "segmentation.segment.local_norm",
         "description": (
             "Normalised-convolution local contrast normalisation inside G. The lab uses "
             "the same sigma rule as _finish(): max(r_eq / 3, 3)."
@@ -663,7 +663,7 @@ SEGMENTATION = [
         "kind": "diagnostic",
         "name": "debug_overlay()",
         "short_name": "Debug overlay",
-        "function": "traffic_sign.segmentation.segment.debug_overlay",
+        "function": "segmentation.segment.debug_overlay",
         "description": (
             "BGR visualisation: G contour in green, inner region tinted blue, low-validity "
             "pixels tinted red."
@@ -681,7 +681,7 @@ FEATURE_FAMILIES = [
     {
         "id": "hist",
         "name": "Color histogram",
-        "function": "traffic_sign.feature_extraction.implementations.histogram.hist_features",
+        "function": "feature_extraction.implementations.histogram.hist_features",
         "description": (
             "Per-channel colour histogram concatenated into one vector. The implementation "
             "supports RGB, HSV and LAB plus optional L1/L2 normalisation."
@@ -692,7 +692,7 @@ FEATURE_FAMILIES = [
     {
         "id": "hog",
         "name": "HOG",
-        "function": "traffic_sign.feature_extraction.implementations.hog.hog_features",
+        "function": "feature_extraction.implementations.hog.hog_features",
         "description": (
             "Histogram of Oriented Gradients using scikit-image on the grayscale crop, "
             "with L2-Hys block normalisation. The actual visualisation helper "
@@ -709,7 +709,7 @@ FEATURE_OP = {
     "operation": "features",
     "name": "Feature extraction",
     "short_name": "FeatureSet",
-    "function": "traffic_sign.feature_extraction.feature_set.FeatureSet.extract_features",
+    "function": "feature_extraction.feature_set.FeatureSet.extract_features",
     "description": (
         "Run the project's FeatureSet on the resolved 128x128 BGR crop. Individual "
         "feature families can be enabled, configured and concatenated in order. "

@@ -11,7 +11,7 @@ from itertools import combinations
 import cv2
 import numpy as np
 
-from traffic_sign.common import IMG_SIZE
+from common import IMG_SIZE
 
 
 @dataclass(frozen=True)
