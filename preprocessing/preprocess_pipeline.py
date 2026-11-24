@@ -117,13 +117,13 @@ def remove_white_drop_overlays(img_bgr, *, config=None, **overrides):
     return remove_white_drops(img_bgr, config=config, **overrides)
 
 
-# Explain: Runs white-circle removal, black-spot removal, and bulk white-drop
+# Explain: Runs white-circle removal, bulk white-drop removal, and black-spot
 # removal at original resolution before resizing or enhancement alters edges.
 def remove_image_overlays(img_bgr, *, white_config=None, black_config=None, drop_config=None):
-    """Remove white circles, dark spots, and bulk white drops before resize."""
+    """Remove white circles, bulk white drops, and dark spots before resize."""
     without_white = remove_white_overlays(img_bgr, config=white_config)
-    without_black = remove_black_overlays(without_white, config=black_config)
-    return remove_white_drop_overlays(without_black, config=drop_config)
+    without_drops = remove_white_drop_overlays(without_white, config=drop_config)
+    return remove_black_overlays(without_drops, config=black_config)
 
 
 # Explain: Scales every sign crop to a square `(size, size)` image. Uses
@@ -161,7 +161,7 @@ def apply_bilateral(img_bgr):
 # array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
 # swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
 #   1) validate_image + to_bgr_uint8
-#   2) remove_image_overlays (white circles + black spots + bulk white drops;
+#   2) remove_image_overlays (white circles + bulk white drops + black spots;
 #      optionally pass `white_config` / `black_config` / `drop_config`)
 #   3) optionally enhance_dark_sign (float-luma dark lift, hue/sat preserved)
 #   4) optionally enhance_bright_sign (highlight-anchored recovery for bright washout)

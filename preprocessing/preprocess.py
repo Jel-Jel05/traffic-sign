@@ -7,7 +7,6 @@ See preprocessing.ipynb for measured choices methods are alternatives, not a sta
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import combinations
 
 import cv2
 import numpy as np
@@ -69,33 +68,39 @@ class WhiteCircleConfig:
 class BlackSpotConfig:
     """Tunable parameters for semi-transparent dark/black overlay removal."""
 
-    # --- Restoration strength (controls how aggressively detected spots are lifted) ---
-    full_removal_confidence: float = 0.85  # Confidence needed for 100% reversal (lower = stronger)
-    max_brightening_gain: float = 10.0  # Max inverse transmission gain (1 / T)
+    # --- Restoration strength (controls how detected shadows are inverted) ---
+    full_removal_confidence: float = 0.85  # Retained for config compatibility
+    max_brightening_gain: float = 6.0  # Max inverse transmission gain (1 / T)
     restored_min_pixel: float = -10.0  # Lower bound on restored pixels before skipping
     restored_max_pixel: float = 265.0  # Upper bound on restored pixels before skipping
-    mask_extension_error: float = 8.0  # Max pixel error when growing mask along edges
-    mask_extension_margin: float = 3.0  # Required margin vs. unmodified exterior palette
+    mask_extension_error: float = 8.0  # Retained for config compatibility
+    mask_extension_margin: float = 3.0  # Retained for config compatibility
 
-    # --- Detection sensitivity (controls which dark spots are detected) ---
-    min_interior_confidence: float = 0.55  # Min confidence for spots inside the image
-    min_border_confidence: float = 0.75  # Min confidence for spots touching image edges
-    min_darker_ratio: float = 0.42  # Min fraction of boundary pixels darker inside
-    min_boundary_fraction: float = 0.27  # Min fraction of boundary matching the dark layer
-    min_fit_support_fraction: float = 0.25  # Min initial guess support across boundary
-    min_transmission: float = 0.07  # Lowest accepted transmission T (0 < T < 0.86)
-    min_spot_area_fraction: float = 0.008  # Min candidate spot area relative to image size
+    # --- Detection sensitivity (controls which dark shadows are detected) ---
+    min_interior_confidence: float = 0.55  # Retained for config compatibility
+    min_border_confidence: float = 0.75  # Retained for config compatibility
+    min_darker_ratio: float = 0.42  # Retained for config compatibility
+    min_boundary_fraction: float = 0.36  # Min fraction of boundary matching zero-offset T
+    min_fit_support_fraction: float = 0.25  # Retained for config compatibility
+    min_transmission: float = 0.17  # Lowest accepted transmission T (0 < T < max_transmission)
+    max_transmission: float = 0.47  # Highest accepted transmission T
+    min_spot_area_fraction: float = 0.015  # Min candidate shadow area relative to image size
     min_colored_boundary_pairs: int = 6  # Min colored edge pixels (protects black digits on white)
-    min_colored_boundary_ratio: float = 0.10  # Min share of colored edge pixels in fit
-    scale_for_dark_images: bool = True  # Gently scale brightness gates when p95 max-channel < 120
+    min_colored_boundary_ratio: float = 0.05  # Min share of colored edge pixels in fit
+    scale_for_dark_images: bool = True  # Scale brightness gates on dark crops
+    min_potential_jump: float = 0.55  # Min conservative Poisson step jump (p97 - p10)
+    min_tv_drop: float = 0.42  # Min relative log-TV reduction along shadow boundary
+    max_channel_spread: float = 0.019  # Max B/G/R transmission spread on boundary inliers
+    max_brighter_ratio: float = 0.08  # Max fraction of boundary pixels brighter inside
+    max_oob_ratio: float = 0.04  # Max fraction of restored pixels exceeding restored_max_pixel
 
     def __post_init__(self):
         if self.full_removal_confidence <= 0:
             raise ValueError("full_removal_confidence must be > 0.")
         if self.max_brightening_gain <= 0:
             raise ValueError("max_brightening_gain must be > 0.")
-        if not (0 < self.min_transmission < 0.86):
-            raise ValueError("min_transmission must be in (0, 0.86).")
+        if not (0 < self.min_transmission < self.max_transmission < 0.86):
+            raise ValueError("Require 0 < min_transmission < max_transmission < 0.86.")
         if self.min_spot_area_fraction <= 0:
             raise ValueError("min_spot_area_fraction must be > 0.")
 
@@ -998,428 +1003,303 @@ def remove_white_circles(observed, *, config=None, **overrides):
     return np.rint(out_f).astype(np.uint8)
 
 
-def _flat_dark_regions(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
-    """Propose flat polygons while protecting thin sign markings."""
-    height, width = observed.shape[:2]
-    gray = cv2.cvtColor(observed, cv2.COLOR_BGR2GRAY)
-    histogram = np.bincount(gray[gray <= 180], minlength=256).astype(float)
-    modes = []
-    for mode in np.argsort(histogram)[::-1]:
-        if histogram[mode] < max(5, gray.size * 0.003):
-            break
-        if all(abs(int(mode) - other) > 8 for other in modes):
-            modes.append(int(mode))
-        if len(modes) == 8:
-            break
-    regions = []
-    for mode in modes:
-        candidate = (np.abs(gray.astype(float) - mode) <= 4).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, connectivity=8)
-        for label in range(1, count):
-            _, _, box_width, box_height, area = stats[label]
-            if not config.min_spot_area_fraction <= area / gray.size <= 0.70 or min(box_width, box_height) < min(height, width) * 0.10:
-                continue
-            region = labels == label
-            contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            contour = max(contours, key=cv2.contourArea)
-            perimeter = cv2.arcLength(contour, True)
-            polygon = cv2.approxPolyDP(contour, max(0.7, perimeter * 0.012), True)[:, 0, :]
-            following = np.roll(polygon, -1, axis=0)
-            lengths = np.linalg.norm(following - polygon, axis=1)
-            border = (
-                ((polygon[:, 0] == 0) & (following[:, 0] == 0)) | ((polygon[:, 0] == width - 1) & (following[:, 0] == width - 1))
-                | ((polygon[:, 1] == 0) & (following[:, 1] == 0)) | ((polygon[:, 1] == height - 1) & (following[:, 1] == height - 1))
-            )
-            long_edges = (lengths >= max(3, min(height, width) * 0.18)) & ~border
-            thickness = cv2.distanceTransform(np.pad(region.astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1].max() * 2
-            if long_edges.sum() < 2 or lengths[long_edges].sum() / max(1, perimeter) < 0.24 or thickness < max(2.5, min(height, width) * 0.06) or np.std(gray[region]) > 5:
-                continue
-            filled = np.zeros((height, width), np.uint8)
-            cv2.drawContours(filled, [contour], -1, 1, -1)
-            regions.append((filled.astype(bool), 'flat polygon'))
-    return regions
-
-
-def _connected_dark_regions(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
-    """Find irregular dark shapes at several brightness levels."""
-    gray = cv2.cvtColor(observed, cv2.COLOR_BGR2GRAY)
-    height, width = gray.shape
-    thresholds = np.unique(np.r_[np.arange(12, 181, 12), np.percentile(gray, np.arange(5, 66, 5)).astype(int)])
-    regions, seen = [], set()
-    for threshold in thresholds:
-        count, labels, stats, _ = cv2.connectedComponentsWithStats((gray <= threshold).astype(np.uint8), connectivity=8)
-        for label in sorted(range(1, count), key=lambda lbl: -stats[lbl, cv2.CC_STAT_AREA])[:8]:
-            _, _, box_width, box_height, area = stats[label]
-            if not (config.min_spot_area_fraction <= area / gray.size <= 0.55 and min(box_width, box_height) >= min(height, width) * 0.08):
-                continue
-            region = labels == label
-            if cv2.distanceTransform(region.astype(np.uint8), cv2.DIST_L2, 5).max() * 2 < max(2.5, min(height, width) * 0.06):
-                continue
-            fingerprint = np.packbits(region).tobytes()
-            if fingerprint not in seen:
-                seen.add(fingerprint)
-                regions.append((region, 'connected dark shape'))
-    return regions
-
-
-def _extract_hough_segments(edges, side):
-    """Extract deduplicated straight edge normals for triangle polygon proposals."""
-    lines = cv2.HoughLinesP(
-        edges, 1, np.pi / 180, threshold=max(6, round(side * 0.10)),
-        minLineLength=max(5, round(side * 0.15)), maxLineGap=max(1, round(side * 0.025)),
-    )
-    segments = []
-    if lines is None:
-        return segments
-    for x1, y1, x2, y2 in lines.reshape(-1, 4):
-        a, b = float(y2 - y1), float(x1 - x2)
-        length = np.hypot(a, b)
-        if not length:
-            continue
-        normal, offset = np.array([a, b]) / length, -(a * x1 + b * y1) / length
-        if normal[0] < 0:
-            normal, offset = -normal, -offset
-        if not any(abs(np.dot(normal, p[0])) > 0.997 and abs(offset - p[1]) < 2 for p in segments):
-            segments.append((normal, offset, float(length)))
-    return sorted(segments, key=lambda row: -row[2])[:24]
-
-
-def _triangle_dark_candidates(width, height, edges, segments, config):
-    """Build valid triangle overlay candidates from triples of Canny Hough segments."""
-    side = min(height, width)
-    regions, seen = [], set()
-    edge_support = cv2.dilate(edges, np.ones((3, 3), np.uint8)) > 0
-    for triple in combinations(segments, 3):
-        points = []
-        for left, right in ((0, 1), (1, 2), (2, 0)):
-            design = np.array([triple[left][0], triple[right][0]])
-            if abs(np.linalg.det(design)) < 0.17:
-                break
-            point = np.linalg.solve(design, -np.array([triple[left][1], triple[right][1]]))
-            if not (-0.3 * width <= point[0] <= 1.3 * width and -0.3 * height <= point[1] <= 1.3 * height):
-                break
-            points.append(point)
-        if len(points) != 3:
-            continue
-        pts_arr = np.asarray(points)
-        if np.min(np.linalg.norm(pts_arr - np.roll(pts_arr, 1, axis=0), axis=1)) < side * 0.12:
-            continue
-        polygon = np.rint(pts_arr).astype(np.int32)
-        mask = np.zeros((height, width), np.uint8)
-        cv2.fillConvexPoly(mask, polygon, 1)
-        boundary = np.zeros((height, width), np.uint8)
-        cv2.polylines(boundary, [polygon], True, 1, 1)
-        if not boundary.sum() or np.mean(edge_support[boundary > 0]) < 0.60:
-            continue
-        fingerprint = np.packbits(mask).tobytes()
-        if max(6, height * width * config.min_spot_area_fraction) <= int(mask.sum()) <= height * width * 0.65 and fingerprint not in seen:
-            seen.add(fingerprint)
-            regions.append((mask.astype(bool), 'three straight boundaries'))
-    return regions
-
-
-def _dark_region_candidates(observed, config=DEFAULT_BLACK_SPOT_CONFIG):
-    """Propose flat, connected, and straight-edged dark regions."""
-    height, width = observed.shape[:2]
-    edges = cv2.Canny(cv2.cvtColor(observed, cv2.COLOR_BGR2GRAY), 24, 65)
-    segments = _extract_hough_segments(edges, min(height, width))
-    return (
-        _flat_dark_regions(observed, config=config)
-        + _connected_dark_regions(observed, config=config)
-        + _triangle_dark_candidates(width, height, edges, segments, config)
-    )
-
-
-def _dark_boundary_pairs(observed, mask):
-    """Collect neighboring colors from both sides of a proposed dark region."""
-    obs_f = observed if observed.dtype == np.float32 else observed.astype(np.float32)
-    h, w = mask.shape
-    inside, outside = [], []
-    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
-        for offset in (1, 2):
-            sy, sx = dy * offset, dx * offset
-            y_in0, y_in1 = max(0, sy), h + min(0, sy)
-            x_in0, x_in1 = max(0, sx), w + min(0, sx)
-            valid = mask[y_in0:y_in1, x_in0:x_in1] & ~mask[y_in0 - sy:y_in1 - sy, x_in0 - sx:x_in1 - sx]
-            if valid.any():
-                inside.append(obs_f[y_in0:y_in1, x_in0:x_in1][valid])
-                outside.append(obs_f[y_in0 - sy:y_in1 - sy, x_in0 - sx:x_in1 - sx][valid])
-    if not inside:
-        return np.empty((0, 3), np.float32), np.empty((0, 3), np.float32)
-    return np.concatenate(inside), np.concatenate(outside)
-
-
 def _dark_brightness_scale(observed):
-    """Scale factor in [0.15, 1.0]: 1.0 on normal crops, lower on very dark crops."""
+    """Scale brightness gates cleanly on underexposed crops in [0.10, 1.0]."""
     p95 = float(np.percentile(observed.max(axis=2), 95))
-    return float(np.clip(p95 / 120.0, 0.15, 1.0))
+    return float(np.clip(p95 / 120.0, 0.10, 1.0))
 
 
-def _best_dark_transmission_guess(outer_colors, observed_colors, colored, color_t, config, s):
-    """Grid-search transmission `T` and neutral offset across darker boundary pixels."""
-    guesses = list(np.arange(0.10, 0.86, 0.05))
-    if config.min_transmission < 0.07:
-        guesses = [config.min_transmission] + guesses
-    if colored.any():
-        histogram, bins = np.histogram(color_t[colored], bins=np.arange(0.05, 0.91, 0.025))
-        guesses.extend((bins[i] + bins[i + 1]) / 2 for i in np.argsort(histogram)[-3:] if histogram[i])
-    neutral_tol, mode_tol = max(2.0, 8.0 * s), max(1.5, 5.0 * s)
-    max_off, bin_step = max(10.0, 55.0 * s), max(1.0, 3.0 * s)
-    hist_bins = np.arange(-4.0 * s, max_off + bin_step + 1.0, bin_step)
-    best = None
-    for T in guesses:
-        offsets = observed_colors - T * outer_colors
-        offset_values, spread = _median_ptp_axis(offsets, axis=1)
-        valid = (spread < neutral_tol) & (offset_values >= -3.0 * s) & (offset_values <= max_off)
-        if int(valid.sum()) < 8:
-            continue
-        histogram, bins = np.histogram(offset_values[valid], bins=hist_bins)
-        idx = int(np.argmax(histogram))
-        mode = (bins[idx] + bins[idx + 1]) / 2
-        good = valid & (np.abs(offset_values - mode) < mode_tol) & (np.max(np.abs(offsets - mode), axis=1) < neutral_tol)
-        support = int(good.sum())
-        if best is None or support > best[0]:
-            best = (support, T, mode, good)
-    return best, max_off
+def _achromatic_step_edges(a, b, min_ch_d, min_hi, min_diff, t_min, t_max):
+    """Detect adjacent 1px pairs with neutral multiplicative darkening inside [t_min, t_max]."""
+    hi, lo = np.maximum(a, b), np.minimum(a, b)
+    b_dark = (a - b).min(axis=2) >= min_ch_d
+    a_dark = (b - a).min(axis=2) >= min_ch_d
+    step = (a_dark | b_dark) & (hi.mean(axis=2) >= min_hi) & ((hi - lo).mean(axis=2) >= min_diff)
+    rat = (lo + 0.5) / np.maximum(hi, 1.0)
+    rmed, rptp = _median_ptp_axis(rat, axis=2)
+    q_tol = np.minimum(0.20, 0.07 + 1.2 / np.maximum(hi.min(axis=2), 4.0))
+    ok = step & (rmed >= t_min) & (rmed <= t_max) & (rptp <= q_tol)
+    return ok, b_dark, a_dark, rmed, hi
 
 
-def _refine_dark_fit_ols(outer_colors, observed_colors, good, fit_tol):
-    """Run two-step OLS refinement of `(T, offset)` on inlier boundary pixels."""
-    T, offset = 1.0, 0.0
-    for _ in range(2):
-        g_cnt = int(good.sum())
-        if g_cnt < 4:
-            return None
-        design = np.column_stack((outer_colors[good].ravel(), np.ones(g_cnt * 3)))
-        T, offset = np.linalg.lstsq(design, observed_colors[good].ravel(), rcond=None)[0]
-        good = np.max(np.abs(observed_colors - (T * outer_colors + offset)), axis=1) < fit_tol
-    return T, offset, good
+def _poisson_neumann_dct(gx, gy):
+    """Solve zero-Neumann discrete Poisson equation for shadow step potential via 2D DCT."""
+    h, w = gx.shape[0], gx.shape[1] + 1
+    div = np.zeros((h, w), np.float32)
+    div[:, :-1] -= gx
+    div[:, 1:] += gx
+    div[:-1, :] -= gy
+    div[1:, :] += gy
+    rhs_dct = cv2.dct(div)
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    denom = (2.0 - 2.0 * np.cos(np.pi * yy / h)) + (2.0 - 2.0 * np.cos(np.pi * xx / w))
+    denom[0, 0] = 1.0
+    phi_dct = rhs_dct / denom
+    phi_dct[0, 0] = 0.0
+    return cv2.idct(phi_dct)
 
 
-def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG, *, dark_scale=None):
-    """Fit observed = T * original + offset, where offset = alpha * overlay_color."""
-    inner, outer = _dark_boundary_pairs(observed, mask)
-    n_inner = len(inner)
-    if n_inner < 12:
-        return None
-    s = (_dark_brightness_scale(observed) if config.scale_for_dark_images else 1.0) if dark_scale is None else dark_scale
-    darker_inside = np.mean(outer - inner, axis=1) > max(2.5, 10.0 * s)
-    if float(darker_inside.mean()) < config.min_darker_ratio:
-        return None
-    outer_colors, observed_colors = outer[darker_inside], inner[darker_inside]
-    c_out = outer_colors - outer_colors.mean(axis=1, keepdims=True)
-    c_in = observed_colors - observed_colors.mean(axis=1, keepdims=True)
-    energy = np.sum(c_out * c_out, axis=1)
-    color_t = np.sum(c_out * c_in, axis=1) / np.maximum(energy, 1)
-    colored = energy > max(14.0, 150.0 * s * s)
-    best, max_off = _best_dark_transmission_guess(outer_colors, observed_colors, colored, color_t, config, s)
-    if best is None:
-        return None
-    support, _, _, good = best
-    min_std = max(2.0, (7.0 if support / n_inner >= 0.65 else 10.5) * s)
-    if support < 10 or support / n_inner < config.min_fit_support_fraction or float(np.std(outer_colors[good])) < min_std:
-        return None
-    ols = _refine_dark_fit_ols(outer_colors, observed_colors, good, max(2.0, 7.0 * s))
-    if ols is None:
-        return None
-    T, offset, good = ols
-    if not (config.min_transmission <= T <= 0.86 and -2.0 * s <= offset <= max_off
-            and offset / max(0.01, 1 - T) <= max(16.0, 70.0 * s)):
-        return None
-    g_cnt = int(good.sum())
-    fraction = g_cnt / n_inner
-    if fraction < config.min_boundary_fraction:
-        return None
-    min_col_ratio = config.min_colored_boundary_ratio * (max(0.45, s) if s < 0.5 else 1.0)
-    if int(np.count_nonzero(good & colored)) < max(config.min_colored_boundary_pairs, g_cnt * min_col_ratio):
-        return None
-    offset, T = max(0.0, float(offset)), float(T)
-    restored = (observed[mask].astype(float) - offset) / T
-    if float(np.mean(np.any((restored < -12) | (restored > 267), axis=1))) > 0.12:
-        return None
-    residual = _fast_median_1d(np.abs(observed_colors[good] - (T * outer_colors[good] + offset)))
-    confidence = float(np.clip((fraction - 0.15) / 0.50, 0, 1) * np.clip(1 - residual / max(3.5, 12.0 * s), 0.2, 1))
-    confidence *= float(np.clip(T / 0.12, 0.35, 1))
-    return dict(T=T, alpha=1 - T, offset=offset, confidence=confidence)
-
-
-def _fill_enclosed_holes(mask, gray, s):
-    """Fill small 4-connected internal dark holes without leaking outward or brightening un-occluded gaps."""
-    if not mask.any():
-        return mask
-    max_hole = max(16, round(int(mask.sum()) * 0.12))
-    dark_limit = float(gray[mask].max()) + max(2.5, 5.0 * s)
-    n_c, lbl, stats, _ = cv2.connectedComponentsWithStats((~mask).astype(np.uint8), connectivity=4)
-    out = mask.copy()
-    adj_kernel = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.uint8)
-    for c in range(1, n_c):
-        if stats[c, cv2.CC_STAT_AREA] > max_hole:
-            continue
-        comp = lbl == c
-        if comp[0].any() or comp[-1].any() or comp[:, 0].any() or comp[:, -1].any():
-            continue
-        fill_px = comp & (gray <= dark_limit)
-        if fill_px.sum() == comp.sum():
-            out |= comp
-        elif fill_px.any():
-            out |= fill_px & (cv2.dilate(out.astype(np.uint8), adj_kernel) > 0)
-    return out
-
-
-def _exterior_color_palette(observed_f, gray, seed, proposal, bin_w, n_bins, s):
-    """Build quantized exterior RGB color palette from pixels outside `proposal`."""
-    pixels = observed_f[~proposal]
-    if len(pixels) < 10:
-        return None
-    bins = (pixels // bin_w).astype(int)
-    keys = bins[:, 0] * (n_bins * n_bins) + bins[:, 1] * n_bins + bins[:, 2]
-    _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    palette = np.array(
-        [pixels[inv == idx].mean(axis=0) for idx in np.argsort(counts)[-24:] if counts[idx] >= max(2, len(pixels) * 0.003)],
-        dtype=np.float32,
-    ).reshape(-1, 3)
-    neutral_material = (np.ptp(observed_f, axis=2) < max(6.0, 20.0 * s)) & (gray > np.percentile(gray[seed], 90) + max(2.5, 10.0 * s))
-    bright = observed_f[(~seed) & ((gray >= np.percentile(gray, 85)) | neutral_material)]
-    if len(bright):
-        b_bins = (bright // bin_w).astype(int)
-        b_keys = b_bins[:, 0] * (n_bins * n_bins) + b_bins[:, 1] * n_bins + b_bins[:, 2]
-        _, b_inv, b_counts = np.unique(b_keys, return_inverse=True, return_counts=True)
-        extra = [bright[b_inv == idx].mean(axis=0) for idx in np.argsort(b_counts)[-12:] if b_counts[idx] >= 3]
-        if extra:
-            palette = np.vstack((palette, extra))
-    return palette if len(palette) >= 2 else None
-
-
-def _compatible_dark_mask(proposal, seed, observed_f, gray, fit, ext_err, ext_margin, min_comp, s):
-    """Filter `proposal` to 4-connected dark pixels matching darkened exterior colors."""
-    bin_w = max(2, round(8 * s))
-    n_bins = 256 // bin_w + 1
-    palette = _exterior_color_palette(observed_f, gray, seed, proposal, bin_w, n_bins, s)
-    if palette is None:
-        return None
-    transformed = fit['T'] * palette + fit['offset']
-    inside_colors = observed_f[proposal]
-    normal_error = np.min(np.max(np.abs(inside_colors[:, None] - palette), axis=2), axis=1)
-    dark_error = np.min(np.max(np.abs(inside_colors[:, None] - transformed), axis=2), axis=1)
-    neutral_continuation = (
-        (np.ptp(inside_colors, axis=1) < max(4.0, 15.0 * s))
-        & (inside_colors.mean(axis=1) > fit['offset'] + max(2.0, 8.0 * s))
-        & (dark_error < max(1.5, 6.0 * s))
+def _icm_refine_shadow_mask(f, mask0, T, *, lam_perim=0.11, cap_ratio=0.80, n_iter=12):
+    """Refine initial Poisson shadow mask by minimizing restored log-TV via red-black ICM."""
+    h, w = mask0.shape
+    tau = float(-np.log(T))
+    cap = float(cap_ratio * tau)
+    L = np.log(f + 0.5)
+    f_max = f.max(axis=2)
+    oob_hard = (f_max + 0.5) / T > 262.0
+    dist_out = cv2.distanceTransform((~mask0).astype(np.uint8), cv2.DIST_L2, 3)
+    unary1 = np.where(oob_hard, 10.0 * cap, 0.0).astype(np.float32)
+    unary1 += (np.clip(((f_max + 0.5) / T - 255.0) / 7.0, 0.0, 1.0) * (1.5 * cap)).astype(np.float32)
+    unary1 += np.clip((dist_out - 4.0) * 0.05 * tau, 0.0, 0.45 * cap).astype(np.float32)
+    M = (mask0 & ~oob_hard).astype(np.float32)
+    yy, xx = np.indices((h, w))
+    cb0 = ((yy + xx) & 1) == 0
+    wh = np.clip(np.maximum(f_max[:, :-1], f_max[:, 1:]) / 12.0, 0.15, 1.0).astype(np.float32)
+    wv = np.clip(np.maximum(f_max[:-1, :], f_max[1:, :]) / 12.0, 0.15, 1.0).astype(np.float32)
+    nbrs = (
+        ((slice(None), slice(1, None)), (slice(None), slice(None, -1)), wh),
+        ((slice(None), slice(None, -1)), (slice(None), slice(1, None)), wh),
+        ((slice(1, None), slice(None)), (slice(None, -1), slice(None)), wv),
+        ((slice(None, -1), slice(None)), (slice(1, None), slice(None)), wv),
     )
-    refined = np.zeros(seed.shape, bool)
-    refined[proposal] = (dark_error < ext_err) & ((dark_error + ext_margin < normal_error) | neutral_continuation)
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(refined.astype(np.uint8), connectivity=4)
-    keep = [lbl for lbl in np.unique(labels[seed]) if lbl > 0 and stats[lbl, cv2.CC_STAT_AREA] >= min_comp]
-    refined = np.isin(labels, keep) if keep else np.zeros(seed.shape, bool)
-    return _fill_enclosed_holes(refined, gray, s) if refined.any() else refined
+    for _ in range(n_iter):
+        changed = False
+        for cb in (cb0, ~cb0):
+            c0, c1 = np.zeros((h, w), np.float32), unary1.copy()
+            for sl_c, sl_n, w_e in nbrs:
+                l_nb = L[sl_n] + tau * M[sl_n][..., None]
+                d0 = np.minimum(np.max(np.abs(L[sl_c] - l_nb), axis=2), cap)
+                d1 = np.minimum(np.max(np.abs((L[sl_c] + tau) - l_nb), axis=2), cap)
+                m_nb = M[sl_n]
+                c0[sl_c] += w_e * d0 + lam_perim * m_nb
+                c1[sl_c] += w_e * d1 + lam_perim * (1.0 - m_nb)
+            new_m = (c1 < c0).astype(np.float32)
+            if (new_m[cb] != M[cb]).any():
+                M[cb] = new_m[cb]
+                changed = True
+        if not changed:
+            break
+    n_c, lbl, stats, _ = cv2.connectedComponentsWithStats((M > 0.5).astype(np.uint8), connectivity=8)
+    keep = np.zeros((h, w), bool)
+    for c in range(1, n_c):
+        area = stats[c, cv2.CC_STAT_AREA]
+        if area >= 8 and ((lbl == c) & mask0).sum() >= max(4, 0.20 * area):
+            keep |= lbl == c
+    return keep
 
 
-def _extend_dark_region(observed, seed, fit, proposals, config=DEFAULT_BLACK_SPOT_CONFIG, *, dark_scale=None):
-    """Follow the same dark layer across colored and white sign material."""
-    s = (_dark_brightness_scale(observed) if config.scale_for_dark_images else 1.0) if dark_scale is None else dark_scale
-    observed_f = observed.astype(np.float32)
-    gray = observed_f.mean(axis=2)
-    best = (seed, fit)
-    radius = max(2, round(min(seed.shape) * 0.10))
-    search = cv2.dilate(seed.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1,) * 2)).astype(bool)
-    matches = []
-    for proposal in [mask for mask, _ in proposals] + [search]:
-        intersection = int((proposal & seed).sum())
-        if seed.sum() * 0.75 <= intersection and seed.sum() * 1.1 <= proposal.sum() <= seed.sum() * 12:
-            matches.append((intersection / max(1, proposal.sum()), proposal))
-    proposals_to_check = [seed] + [p for _, p in sorted(matches, key=lambda row: -row[0])[:8]]
-    ext_err, ext_margin = max(1.5, config.mask_extension_error * s), max(0.75, config.mask_extension_margin * s)
-    min_comp = max(6, round(seed.size * 0.002))
-    for proposal in proposals_to_check:
-        refined = _compatible_dark_mask(proposal, seed, observed_f, gray, fit, ext_err, ext_margin, min_comp, s)
-        if refined is None or not refined.any():
+def _shadow_boundary_pairs(f, mask):
+    """Collect 4-connected (inside, outside) BGR pairs along the boundary of `mask`."""
+    h, w = mask.shape
+    pin_l, pout_l = [], []
+    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+        y0, y1 = max(0, dy), h + min(0, dy)
+        x0, x1 = max(0, dx), w + min(0, dx)
+        edge = mask[y0:y1, x0:x1] & ~mask[y0 - dy:y1 - dy, x0 - dx:x1 - dx]
+        if edge.any():
+            pin_l.append(f[y0:y1, x0:x1][edge])
+            pout_l.append(f[y0 - dy:y1 - dy, x0 - dx:x1 - dx][edge])
+    if not pin_l:
+        return None, None
+    return np.vstack(pin_l), np.vstack(pout_l)
+
+
+def _score_shadow_mask(f, mask, t_init, s, cfg, t_min, t_max):
+    """Fit zero-offset transmission T and measure physical boundary consistency."""
+    area = float(mask.mean())
+    if not (cfg.min_spot_area_fraction <= area <= 0.65):
+        return None
+    pin, pout = _shadow_boundary_pairs(f, mask)
+    if pin is None or len(pin) < 14:
+        return None
+    n_bnd = len(pin)
+    usable = pout.mean(axis=1) >= max(4.0, 10.0 * s)
+    n_us = int(usable.sum())
+    if n_us < 10:
+        return None
+    pu_in, pu_out = pin[usable], pout[usable]
+    fit_tol = max(1.8, 6.0 * s)
+    good = np.max(np.abs((pu_in + 0.5) - t_init * pu_out), axis=1) < fit_tol
+    T = t_init
+    for _ in range(3):
+        if int(good.sum()) < 8:
+            return None
+        gi, go = pu_in[good], pu_out[good]
+        T = float(np.sum((gi + 0.5) * go) / np.maximum(np.sum(go * go), 1.0))
+        good = np.max(np.abs((pu_in + 0.5) - T * pu_out), axis=1) < fit_tol
+    g_cnt = int(good.sum())
+    if g_cnt < 8 or not (t_min <= T <= t_max):
+        return None
+    gi, go = pu_in[good], pu_out[good]
+    t_ch = np.sum((gi + 0.5) * go, axis=0) / np.maximum(np.sum(go * go, axis=0), 1.0)
+    ch_spread = float(t_ch.max() - t_ch.min())
+    c_out = pu_out - pu_out.mean(axis=1, keepdims=True)
+    col_cnt = int((good & (np.sum(c_out * c_out, axis=1) > max(4.0, 120.0 * s * s))).sum())
+    go_y = go.mean(axis=1)
+    tau = float(-np.log(T))
+    cap = float(0.80 * tau)
+    l_in, l_out = np.log(pu_in + 0.5), np.log(pu_out + 0.5)
+    tv_b = float(np.mean(np.minimum(np.max(np.abs(l_in - l_out), axis=1), cap)))
+    tv_a = float(np.mean(np.minimum(np.max(np.abs((l_in + tau) - l_out), axis=1), cap)))
+    return dict(
+        T=T, mask=mask, frac_all=g_cnt / n_bnd, frac_us=g_cnt / n_us,
+        brighter=float(((pin - pout).mean(axis=1) > max(1.8, 5.0 * s)).mean()),
+        oob=float(np.mean(np.any((f[mask] + 0.5) / T - 0.5 > cfg.restored_max_pixel, axis=1))),
+        ch_spread=ch_spread, col_cnt=col_cnt, out_std=float(np.std(go)),
+        out_span=float(np.percentile(go_y, 90) - np.percentile(go_y, 10)),
+        g_cnt=g_cnt, tv_drop=(tv_b - tv_a) / max(cap, 0.1),
+        tv_energy=float(n_us) * (tv_b - tv_a), area=area,
+    )
+
+
+def _accept_shadow_candidate(sc, dp, phi_jump, s, cfg):
+    """Apply conservative physical acceptance gates to protect clean and ambiguous signs."""
+    has_color = sc["col_cnt"] >= max(
+        cfg.min_colored_boundary_pairs, int(cfg.min_colored_boundary_ratio * sc["g_cnt"])
+    )
+    strong_diverse = (
+        sc["out_span"] >= max(16.0, 40.0 * s)
+        and sc["ch_spread"] <= 0.015
+        and sc["frac_all"] >= 0.50
+        and sc["tv_drop"] >= 0.50
+        and sc["col_cnt"] >= 3
+    )
+    max_chsp = max(cfg.max_channel_spread, 0.028) if s < 0.20 else cfg.max_channel_spread
+    min_std = max(1.2, 7.0 * s) if s < 0.20 else max(3.0, 7.0 * s)
+    return (
+        dp >= cfg.min_potential_jump
+        and phi_jump >= 0.35
+        and sc["tv_drop"] >= cfg.min_tv_drop
+        and sc["frac_all"] >= cfg.min_boundary_fraction
+        and sc["frac_us"] >= max(cfg.min_boundary_fraction, 0.42)
+        and sc["brighter"] <= cfg.max_brighter_ratio
+        and sc["oob"] <= cfg.max_oob_ratio
+        and sc["ch_spread"] <= max_chsp
+        and sc["out_std"] >= min_std
+        and (has_color or strong_diverse)
+    )
+
+
+def _evaluate_shadow_mode(f, phi, t0, dp, s, cfg, t_min, t_max):
+    """Threshold Poisson potential at mode `t0`, refine with ICM, and validate."""
+    p_lo = float(np.percentile(phi, 10))
+    step_ref = min(dp, 1.0)
+    best = None
+    for lvl in (0.38, 0.52):
+        m0 = phi >= (p_lo + lvl * step_ref)
+        if not (cfg.min_spot_area_fraction <= float(m0.mean()) <= 0.65):
             continue
-        if proposal is seed:
-            seed_refit = _fit_dark_layer(observed_f, refined, config=config, dark_scale=s)
-            best = (refined, seed_refit if (seed_refit and seed_refit['confidence'] >= fit['confidence'] * 0.85) else fit)
+        m1 = _icm_refine_shadow_mask(f, m0, t0, lam_perim=0.11, cap_ratio=0.80, n_iter=12)
+        sc = _score_shadow_mask(f, m1, t0, s, cfg, t_min, t_max)
+        if sc is not None and abs(sc["T"] - t0) > 0.015:
+            m2 = _icm_refine_shadow_mask(f, m1, sc["T"], lam_perim=0.11, cap_ratio=0.80, n_iter=6)
+            sc2 = _score_shadow_mask(f, m2, sc["T"], s, cfg, t_min, t_max)
+            if sc2 is not None and sc2["tv_drop"] >= sc["tv_drop"]:
+                sc = sc2
+        if sc is None:
             continue
-        candidate_fit = _fit_dark_layer(observed_f, refined, config=config, dark_scale=s)
-        if (
-            candidate_fit
-            and refined.sum() > best[0].sum() * 1.05
-            and candidate_fit['confidence'] >= best[1]['confidence'] * 0.88
-            and not (best[1]['confidence'] >= config.min_border_confidence and candidate_fit['confidence'] < config.min_border_confidence)
-        ):
-            best = (refined, candidate_fit)
+        non_mask = ~sc["mask"]
+        phi_jump = float(phi[sc["mask"]].mean() - phi[non_mask].mean()) if non_mask.any() else 0.0
+        if not _accept_shadow_candidate(sc, dp, phi_jump, s, cfg):
+            continue
+        base_score = sc["tv_drop"] * (0.4 + 0.6 * sc["frac_all"]) - 1.5 * sc["brighter"] - 2.0 * sc["oob"]
+        rank = base_score * (max(sc["tv_energy"], 1e-6) ** 0.25)
+        sc["rank"] = rank
+        if best is None or rank > best["rank"]:
+            best = sc
     return best
 
 
-def _merge_dark_layers(sample, candidates, cfg, dark_scale):
-    """Merge candidate regions sharing transmission `T` and neutral offset into layers."""
-    layers = []
-    sample_f = sample.astype(np.float32)
-    for region, kind in candidates:
-        fit = _fit_dark_layer(sample_f, region, config=cfg, dark_scale=dark_scale)
-        if fit is None or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
+def _detect_shadow_layer(sample, cfg, s):
+    """Detect the dominant multiplicative dark shadow polygon via directed Poisson + ICM."""
+    t_min = max(cfg.min_transmission, 1.0 / cfg.max_brightening_gain)
+    t_max = cfg.max_transmission
+    if t_min >= t_max:
+        return None
+    f = sample.astype(np.float32)
+    min_hi, min_diff, min_ch_d = max(4.5, 14.0 * s), max(2.5, 9.0 * s), max(1.5, 4.0 * s)
+    ok_x, bdx, adx, rmx, hix = _achromatic_step_edges(f[:, :-1], f[:, 1:], min_ch_d, min_hi, min_diff, t_min, t_max)
+    ok_y, bdy, ady, rmy, hiy = _achromatic_step_edges(f[:-1, :], f[1:, :], min_ch_d, min_hi, min_diff, t_min, t_max)
+    t_all = np.concatenate([rmx[ok_x], rmy[ok_y]])
+    if len(t_all) < 10:
+        return None
+    bins = np.arange(max(0.05, t_min - 0.01), min(0.86, t_max + 0.025), 0.025)
+    if len(bins) < 3:
+        return None
+    hist, edges = np.histogram(t_all, bins=bins)
+    hist_s = hist[:-1] + hist[1:]
+    best = None
+    for idx in np.argsort(-hist_s)[:2]:
+        if hist_s[idx] < 8:
             continue
-        strong_poly = kind != 'connected dark shape' and fit['confidence'] >= cfg.min_interior_confidence * 0.65
-        layer = next((l for l in layers if abs(l['fit']['T'] - fit['T']) < 0.035 and abs(l['fit']['offset'] - fit['offset']) < 3), None)
-        if layer is None:
-            layers.append(dict(region=region.copy(), fit=fit, kind=kind, has_polygon=strong_poly))
-        else:
-            layer['region'] |= region
-            layer['has_polygon'] = layer['has_polygon'] or strong_poly
-            if fit['confidence'] > layer['fit']['confidence']:
-                layer['fit'], layer['kind'] = fit, kind
-    return layers
+        t0 = float(edges[idx + 1])
+        tol_x = np.minimum(0.14, 0.045 + 0.8 / np.maximum(hix.min(axis=2), 4.0))
+        tol_y = np.minimum(0.14, 0.045 + 0.8 / np.maximum(hiy.min(axis=2), 4.0))
+        mx = ok_x & (np.abs(rmx - t0) <= tol_x)
+        my = ok_y & (np.abs(rmy - t0) <= tol_y)
+        if int(mx.sum()) + int(my.sum()) < 8:
+            continue
+        gx = np.where(mx & bdx, 1.0, np.where(mx & adx, -1.0, 0.0)).astype(np.float32)
+        gy = np.where(my & bdy, 1.0, np.where(my & ady, -1.0, 0.0)).astype(np.float32)
+        phi = _poisson_neumann_dct(gx, gy)
+        dp = float(np.percentile(phi, 97) - np.percentile(phi, 10))
+        if dp < min(0.48, cfg.min_potential_jump):
+            continue
+        cand = _evaluate_shadow_mode(f, phi, t0, dp, s, cfg, t_min, t_max)
+        if cand is not None and (best is None or cand["rank"] > best["rank"]):
+            best = cand
+    return best
 
 
-def _restore_dark_layers(observed, sample, layers, candidates, cfg, dark_scale):
-    """Extend merged dark layers, upsample maps, and invert validated dark attenuation."""
-    height, width = observed.shape[:2]
-    sample_f = sample.astype(np.float32)
-    strength = np.zeros(sample.shape[:2], np.float32)
-    T = np.ones(sample.shape[:2], np.float32)
-    offset = np.zeros(sample.shape[:2], np.float32)
-    for layer in layers:
-        region, fit = layer['region'], layer['fit']
-        combined_fit = _fit_dark_layer(sample_f, region, config=cfg, dark_scale=dark_scale)
-        if combined_fit and combined_fit['confidence'] > fit['confidence']:
-            fit = combined_fit
-        region, fit = _extend_dark_region(sample, region, fit, candidates, config=cfg, dark_scale=dark_scale)
-        if dark_scale < 0.6 and region.mean() < 0.025:
-            continue
-        touches_border = region[0].any() or region[-1].any() or region[:, 0].any() or region[:, -1].any()
-        min_conf = cfg.min_border_confidence if (not layer['has_polygon']) and touches_border else cfg.min_interior_confidence
-        if fit['confidence'] < min_conf or 1 / fit['T'] > cfg.max_brightening_gain + 1e-6:
-            continue
-        accepted = region & (fit['confidence'] > strength)
-        strength[accepted], T[accepted], offset[accepted] = fit['confidence'], fit['T'], fit['offset']
-    strength = np.minimum(cv2.resize(strength, (width, height), interpolation=cv2.INTER_NEAREST) / cfg.full_removal_confidence, 1.0)
-    T = cv2.resize(T, (width, height), interpolation=cv2.INTER_NEAREST)
-    offset = cv2.resize(offset, (width, height), interpolation=cv2.INTER_NEAREST)
+def _invert_shadow_pixels(observed, mask_full, T, cfg):
+    """Invert neutral multiplicative darkening (pix + 0.5) / T - 0.5 safely."""
     out = observed.copy()
+    if not mask_full.any():
+        return out
     obs_f = observed.astype(np.float32)
-    restored = (obs_f - offset[..., None]) / T[..., None]
-    possible = np.all((restored >= cfg.restored_min_pixel) & (restored <= cfg.restored_max_pixel), axis=2)
-    mask = (strength > 0) & possible
-    out[mask] = np.clip(np.rint(obs_f[mask] * (1 - strength[mask, None]) + np.clip(restored, 0, 255)[mask] * strength[mask, None]), 0, 255).astype(np.uint8)
+    pix = obs_f[mask_full]
+    p_min, p_max = pix.min(axis=1), pix.max(axis=1)
+    ultra = (p_min < 0.5) & (p_max <= 4.0)
+    if ultra.any():
+        p_mean = pix[ultra].mean(axis=1, keepdims=True)
+        w_ach = (0.35 * (1.0 - p_max[ultra] / 5.0))[:, None]
+        pix = pix.copy()
+        pix[ultra] = pix[ultra] * (1.0 - w_ach) + p_mean * w_ach
+    rest = (pix + 0.5) / T - 0.5
+    valid = np.all((rest >= cfg.restored_min_pixel) & (rest <= cfg.restored_max_pixel), axis=1)
+    ys, xs = np.where(mask_full)
+    out[ys[valid], xs[valid]] = np.clip(np.rint(rest[valid]), 0, 255).astype(np.uint8)
     return out
 
 
 def remove_black_spots(observed, *, config=None, **overrides):
-    """Reverse supported dark overlays in a BGR uint8 image, without resizing.
+    """Reverse multiplicative dark shadow overlays in a BGR uint8 image, without resizing.
 
-    Uses `BlackSpotConfig` settings (or keyword overrides) to check connected
-    dark shapes and polygons, then fits their opacity. Opaque or ambiguous
-    regions are left alone. The input is never modified.
+    Uses `BlackSpotConfig` settings (or keyword overrides) to detect directed
+    achromatic step edges, reconstruct candidate shadow masks via Poisson
+    integration and restored-TV ICM refinement, and invert verified shadows.
+    The input is never modified.
     """
     cfg = _resolve_config(config, DEFAULT_BLACK_SPOT_CONFIG, overrides)
     height, width = observed.shape[:2]
-    scale = min(1.0, 144 / max(height, width))
-    sample = observed if scale == 1 else cv2.resize(
+    if min(height, width) < 8:
+        return observed.copy()
+    scale = min(1.0, 160 / max(height, width))
+    sample = observed if scale == 1.0 else cv2.resize(
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
-        interpolation=cv2.INTER_AREA,
+        interpolation=cv2.INTER_NEAREST,
     )
-    dark_scale = _dark_brightness_scale(sample) if cfg.scale_for_dark_images else 1.0
-    candidates = _dark_region_candidates(sample, config=cfg)
-    layers = _merge_dark_layers(sample, candidates, cfg, dark_scale)
-    return _restore_dark_layers(observed, sample, layers, candidates, cfg, dark_scale)
+    s = _dark_brightness_scale(sample) if cfg.scale_for_dark_images else 1.0
+    best = _detect_shadow_layer(sample, cfg, s)
+    if best is None:
+        return observed.copy()
+    mask_full = best["mask"]
+    if scale < 1.0:
+        up_mask = cv2.resize(mask_full.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        refined = _icm_refine_shadow_mask(observed.astype(np.float32), up_mask, best["T"], n_iter=3)
+        mask_full = refined if refined.any() else up_mask
+    return _invert_shadow_pixels(observed, mask_full, best["T"], cfg)
 
 
 @lru_cache(maxsize=1)
@@ -1456,7 +1336,7 @@ def _estimate_drop_residual(img_f, k=None):
     """Estimate neutral additive bright excess above local elliptical opening."""
     h, w = img_f.shape[:2]
     if k is None:
-        k = 9 if min(h, w) >= 32 else 7
+        k = 13 if min(h, w) >= 64 else 11
     diff = img_f - cv2.morphologyEx(img_f, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     d_med, d_ptp = _median_ptp_axis(diff, axis=2)
     return np.where((d_ptp <= 24.0) | (img_f.max(axis=2) >= 214.0), np.maximum(d_med, 0.0), 0.0)
@@ -1699,6 +1579,79 @@ def _apply_incremental_drop(cur_f, mask, cur_blur, fit):
     cur_blur[ry0:ry1, rx0:rx1] = _blur3_roi(mask, ry0, ry1, rx0, rx1)
 
 
+def _peel_trial_sequence(img_f, entry, dx, cfg):
+    """Peel up to 4 overlapping drops sequentially on a working copy for one template."""
+    h, w = img_f.shape[:2]
+    kernel, k_zm, line_off = entry[0], entry[5], entry[7]
+    kh, kw = kernel.shape
+    x_shift, y_shift = 1 + max(0, -dx), 1
+    amp_bounds = (cfg.min_amplitude, cfg.max_amplitude)
+    cur_f, mask, cur_blur, hits = img_f.copy(), np.zeros((h, w), np.float32), np.zeros((h, w), np.float32), []
+    for _ in range(4):
+        res_p = _estimate_drop_residual(cur_f)
+        if float(res_p.max()) < 45.0:
+            break
+        rb = cv2.copyMakeBorder(res_p, kh, kh, kw, kw, cv2.BORDER_CONSTANT, value=0.0)
+        corr = cv2.matchTemplate(rb, k_zm, cv2.TM_CCORR)
+        py, px = np.where((corr == cv2.dilate(corr, np.ones((5, 5), np.uint8))) & (corr > 15.0))
+        if len(py) == 0:
+            break
+        best_f = None
+        for ii in np.argsort(-corr[py, px])[:8]:
+            fy, fx = int(py[ii]) - kh, int(px[ii]) - kw
+            ry0, ry1, rx0, rx1 = max(0, fy), min(h, fy + kh), max(0, fx), min(w, fx + kw)
+            if ry1 <= ry0 or rx1 <= rx0 or float(res_p[ry0:ry1, rx0:rx1].max()) < 45.0:
+                continue
+            for oy in (0, -1, 1):
+                for ox in (0, -1, 1):
+                    fit = _fit_incremental_drop(
+                        cur_f, mask, cur_blur, fx + x_shift + ox, fy + y_shift + oy, line_off,
+                        amp_bounds, None, 0.35, 0.62,
+                        min_pairs=6, min_underflow=-8.0, allow_fixed_fallback=False,
+                        res_p=res_p, min_res_ratio=0.40,
+                    )
+                    if fit and (best_f is None or fit['energy'] > best_f['energy']):
+                        best_f = fit
+        if best_f is None:
+            break
+        _apply_incremental_drop(cur_f, mask, cur_blur, best_f)
+        hits.append(best_f)
+    return hits
+
+
+def _scan_overlapping_drops(img_f, res, bank, keys, cfg):
+    """Guarded Stage-1 fallback when diagonal/small-crop drops overlap without isolated pairs."""
+    if float(res.max()) < 80.0:
+        return None
+    h, w = img_f.shape[:2]
+    scored_keys = []
+    for key in keys:
+        kernel, k_zm = bank[key][0], bank[key][5]
+        kh, kw = kernel.shape
+        if kh > h + 8 or kw > w + 8:
+            continue
+        rb = cv2.copyMakeBorder(res, kh, kh, kw, kw, cv2.BORDER_CONSTANT, value=0.0)
+        scored_keys.append((float(cv2.matchTemplate(rb, k_zm, cv2.TM_CCORR).max()), key))
+    scored_keys.sort(key=lambda item: -item[0])
+    best_template = None
+    for _, key in scored_keys[:6]:
+        hits = _peel_trial_sequence(img_f, bank[key], key[0], cfg)
+        if len(hits) < cfg.min_drops:
+            continue
+        amp_med = _fast_median_1d(np.array([f['A'] for f in hits]))
+        cons = [f for f in hits if abs(f['A'] - amp_med) <= cfg.amplitude_tolerance]
+        if len(cons) < cfg.min_drops:
+            continue
+        inls = sorted((f['inl'] for f in cons), reverse=True)
+        tot_score = sum(f['score'] for f in cons)
+        if inls[0] >= 0.72 and (inls[1] >= 0.55 or len(cons) >= 3) and tot_score >= 1.15:
+            rank_val = sum(f['energy'] for f in cons) * (0.5 + 0.5 * float(np.mean(inls)))
+            cand = (rank_val, len(cons), tot_score, key, amp_med)
+            if best_template is None or cand[0] > best_template[0]:
+                best_template = cand
+    return best_template
+
+
 def _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
     """Iteratively peel standard isolated or newly exposed logical-OR white drops."""
     h, w = cur_f.shape[:2]
@@ -1740,6 +1693,40 @@ def _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
             break
 
 
+def _fit_unlock_roi(cur_f, mask, cur_blur, x0_base, y0_base, line_off, tight_bounds, peel_bounds, amp_med, res_p, roi_pk, near_border):
+    """Search 5x5 neighborhood for overlapping, stacked, or border-clipped drop unlock."""
+    best_f = None
+    if roi_pk >= 70.0:
+        for oy in (0, -1, 1, -2, 2):
+            for ox in (0, -1, 1, -2, 2):
+                fit = _fit_incremental_drop(
+                    cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                    tight_bounds, amp_med, 0.48, 0.62,
+                    min_pairs=8, min_underflow=-2.0, allow_fixed_fallback=(roi_pk >= 105.0),
+                    res_p=res_p, min_res_ratio=0.55,
+                )
+                if fit is None and roi_pk >= 105.0:
+                    fit = _fit_incremental_drop(
+                        cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                        tight_bounds, amp_med, 0.35, 0.48,
+                        min_pairs=8, min_underflow=0.0, allow_fixed_fallback=True,
+                        res_p=res_p, min_res_ratio=0.60,
+                    )
+                if fit and (best_f is None or fit['energy'] > best_f['energy']):
+                    best_f = fit
+    if best_f is None and near_border:
+        for oy in (0, -1, 1, -2, 2):
+            for ox in (0, -1, 1, -2, 2):
+                fit = _fit_incremental_drop(
+                    cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
+                    peel_bounds, amp_med, 0.68, 0.36,
+                    min_pairs=4, min_underflow=-8.0, allow_fixed_fallback=True,
+                )
+                if fit and (best_f is None or fit['energy'] > best_f['energy']):
+                    best_f = fit
+    return best_f
+
+
 def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
     """Run one guarded unlock pass for overlapping double-drops, sign edges, and border clips."""
     h, w = cur_f.shape[:2]
@@ -1748,7 +1735,7 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
     pad_y, pad_x, x_shift, y_shift = kh, kw, 1 + max(0, -dx), 1
     peel_bounds = (amp_med - cfg.peel_amplitude_tolerance, amp_med + cfg.peel_amplitude_tolerance)
     tight_bounds = (amp_med - cfg.amplitude_tolerance, amp_med + cfg.amplitude_tolerance)
-    res_p = _estimate_drop_residual(cur_f, k=(13 if min(h, w) >= 64 else None))
+    res_p = _estimate_drop_residual(cur_f, k=(13 if min(h, w) >= 64 else 11))
     if float(res_p.max()) < 24.0:
         return 0
     res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
@@ -1765,29 +1752,11 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
         roi_pk = float(res_p[ry0_c:ry1_c, rx0_c:rx1_c].max())
         if roi_pk < 24.0:
             continue
-        x0_base, y0_base = fx + x_shift, fy + y_shift
-        best_f = None
-        if roi_pk >= 70.0:
-            for oy in (0, -1, 1, -2, 2):
-                for ox in (0, -1, 1, -2, 2):
-                    fit = _fit_incremental_drop(
-                        cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
-                        tight_bounds, amp_med, 0.48, 0.62,
-                        min_pairs=8, min_underflow=-2.0, allow_fixed_fallback=(roi_pk >= 105.0),
-                        res_p=res_p, min_res_ratio=0.55,
-                    )
-                    if fit and (best_f is None or fit['energy'] > best_f['energy']):
-                        best_f = fit
-        if best_f is None and (fy <= 2 or fy + kh >= h - 2 or fx <= 2 or fx + kw >= w - 2):
-            for oy in (0, -1, 1, -2, 2):
-                for ox in (0, -1, 1, -2, 2):
-                    fit = _fit_incremental_drop(
-                        cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
-                        peel_bounds, amp_med, 0.68, 0.36,
-                        min_pairs=4, min_underflow=-8.0, allow_fixed_fallback=True,
-                    )
-                    if fit and (best_f is None or fit['energy'] > best_f['energy']):
-                        best_f = fit
+        near_border = fy <= 2 or fy + kh >= h - 2 or fx <= 2 or fx + kw >= w - 2
+        best_f = _fit_unlock_roi(
+            cur_f, mask, cur_blur, fx + x_shift, fy + y_shift, line_off,
+            tight_bounds, peel_bounds, amp_med, res_p, roi_pk, near_border,
+        )
         if best_f is not None:
             _apply_incremental_drop(cur_f, mask, cur_blur, best_f)
             unlocked += 1
@@ -1819,21 +1788,27 @@ def remove_white_drops(observed, *, config=None, **overrides):
         img_f[1:, :, :] - img_f[:-1, :, :], img_f[:, 1:, :] - img_f[:, :-1, :],
         np.maximum(img_max[1:, :], img_max[:-1, :]), np.maximum(img_max[:, 1:], img_max[:, :-1]),
     )
-    best_template = _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, [(dx, 5) for dx in range(-6, 7)], 0.58, 8, cfg, full_grads)
+    keys5 = [(dx, 5) for dx in range(-6, 7)]
+    best_template = _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, keys5, 0.58, 8, cfg, full_grads)
     if best_template is None:
         keys_alt = [(dx, dy) for dy in (4, 6) for dx in range(-6, 7)]
         best_template = _scan_drop_templates(img_f, res_pad, res_dil, pad_s1, bank, keys_alt, 0.65, 5, cfg, full_grads)
+    from_overlap = False
+    if best_template is None:
+        best_template = _scan_overlapping_drops(img_f, res, bank, keys5, cfg)
+        from_overlap = best_template is not None
     if best_template is None:
         return observed.copy()
     _, n_hits, tot_score, best_key, amp_med = best_template
-    if n_hits < cfg.min_drops or (n_hits == 2 and tot_score < cfg.min_pair_score):
+    min_pair = 1.15 if from_overlap else cfg.min_pair_score
+    if n_hits < cfg.min_drops or (n_hits == 2 and tot_score < min_pair):
         return observed.copy()
     dx, _ = best_key
     entry = bank[best_key]
     mask = np.zeros((h, w), np.float32)
     cur_blur = np.zeros((h, w), np.float32)
     cur_f = img_f.copy()
-    for _round in range(5):
+    for _round in range(6):
         _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg)
         if _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg) == 0:
             break
@@ -1841,12 +1816,10 @@ def remove_white_drops(observed, *, config=None, **overrides):
 
 
 def remove_overlays(observed, *, white_config=None, black_config=None, drop_config=None):
-    """Remove white circles, black spots, and bulk white drops at original resolution."""
-    cleaned = remove_black_spots(
-        remove_white_circles(observed, config=white_config),
-        config=black_config,
-    )
-    return remove_white_drops(cleaned, config=drop_config)
+    """Remove white circles, bulk white drops, and black spots at original resolution."""
+    without_white = remove_white_circles(observed, config=white_config)
+    without_drops = remove_white_drops(without_white, config=drop_config)
+    return remove_black_spots(without_drops, config=black_config)
 
 
 def _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=4.5):
