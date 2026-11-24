@@ -22,6 +22,7 @@ from traffic_sign.preprocessing.preprocess import (
     WhiteCircleConfig,
     WhiteDropConfig,
     _apply_lab_lightness_preserving_color,
+    compress_bright_ceiling,
     enhance_bright_sign,
     enhance_dark_sign,
     remove_black_spots,
@@ -206,7 +207,8 @@ def _apply_pipeline_lighting(
 #      or legacy `enhance_dark` / `enhance_bright` toggles)
 #   4) resize_image (square 128x128 by default)
 #   5) apply_clahe (color-preserving local lightness contrast recovery)
-#   6) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
+#   6) compress_bright_ceiling (when standardize_light enabled: softens glaring white sky)
+#   7) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
     img_bgr,
@@ -257,6 +259,9 @@ def preprocess_pipeline(
     )
     out = resize_image(out, size=size)
     out = apply_clahe(out)
+    use_standard = (not enhance_dark and not enhance_bright) if standardize_light is None else standardize_light
+    if use_standard:
+        out = compress_bright_ceiling(out)
     out = apply_bilateral(out)
     return out
 
@@ -275,6 +280,7 @@ __all__ = [
     "remove_white_drop_overlays",
     "remove_image_overlays",
     "standardize_lighting",
+    "compress_bright_ceiling",
     "enhance_bright_sign",
     "enhance_dark_sign",
     "resize_image",

@@ -548,7 +548,14 @@ def _detect_white_layers(observed, config=DEFAULT_WHITE_CIRCLE_CONFIG):
     return _suppress_duplicate_white_layers(accepted, width, height)
 
 
-def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
+def _smooth_alpha_mode(vals, bin_step, bin_top):
+    """Return the 3-bin smoothed histogram mode center for alpha samples."""
+    hist, bins = np.histogram(vals, bins=np.arange(0.0, bin_top, bin_step))
+    idx = (int(np.argmax(hist[:-2] + hist[1:-1] + hist[2:])) + 1) if len(hist) >= 3 else int(np.argmax(hist))
+    return 0.5 * (bins[idx] + bins[idx + 1])
+
+
+def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None, min_support=10):
     """Score an exact integer cv2.circle disc by its 4-connected white boundary pairs."""
     height, width = obs_f.shape[:2]
     mask_u8 = np.zeros((height, width), np.uint8)
@@ -570,25 +577,30 @@ def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
     pin, pout = np.vstack(pairs_in), np.vstack(pairs_out)
     n_total = len(pin)
     denom = 255.0 - pout
-    usable = denom.min(axis=1) > 8.0
+    d_min = denom.min(axis=1)
+    usable = d_min > 8.0
     n_usable = int(usable.sum())
-    if n_usable < 10:
+    if n_usable < min_support:
         return None
-    pin, pout, denom = pin[usable], pout[usable], denom[usable]
+    pin, pout, denom, d_min = pin[usable], pout[usable], denom[usable], d_min[usable]
     diff = pin - pout
     ratio = diff / denom
     a, spread = _median_ptp_axis(ratio, axis=1)
-    consistent = (a >= 12.0 / 255.0) & (a < cfg.max_white_opacity) & (spread < cfg.max_channel_spread) & (diff.min(axis=1) >= 1.0)
-    if int(consistent.sum()) < 8:
+    q_sp = np.minimum(0.10, 1.5 / d_min)
+    q_cl = np.minimum(0.06, 1.2 / d_min)
+    consistent = (
+        (a >= 12.0 / 255.0) & (a < cfg.max_white_opacity)
+        & (spread < cfg.max_channel_spread + q_sp) & (diff.min(axis=1) >= 1.0)
+    )
+    if int(consistent.sum()) < max(6, min_support - 2):
         return None
     bin_top = max(0.901, cfg.max_white_opacity + 0.051)
-    hist, bins = np.histogram(a[consistent], bins=np.arange(0, bin_top, 0.02))
-    idx = int(np.argmax(hist))
-    cluster = consistent & (np.abs(a - 0.5 * (bins[idx] + bins[idx + 1])) < 0.035)
+    mode = _smooth_alpha_mode(a[consistent], 0.02, bin_top)
+    cluster = consistent & (np.abs(a - mode) < 0.035 + q_cl)
     support = int(cluster.sum())
     fraction = support / len(a)
     min_f = cfg.min_boundary_fraction if min_fraction is None else min_fraction
-    if support < 10 or fraction < min_f:
+    if support < min_support or fraction < min_f:
         return None
     overshoot = float((diff.min(axis=1) < 0).mean())
     alpha_bgr = np.clip(np.median(ratio[cluster], axis=0), 0.0, cfg.max_white_opacity).astype(np.float32)
@@ -630,10 +642,13 @@ def _align_concentric_centers(obs_f, refined, cfg, min_f, max_overshoot):
         return
     for i, item in enumerate(refined):
         for scx, scy in strong_centers:
-            if (item['cx'], item['cy']) != (scx, scy) and np.hypot(item['cx'] - scx, item['cy'] - scy) <= 4.5:
-                for dr in range(-3, 4):
+            if (item['cx'], item['cy']) != (scx, scy) and np.hypot(item['cx'] - scx, item['cy'] - scy) <= 3.0:
+                for dr in (-1, 0, 1):
                     r_try = item['radius'] + dr
-                    if r_try < 3:
+                    if r_try < 3 or any(
+                        j != i and np.hypot(other['cx'] - scx, other['cy'] - scy) <= 2 and abs(other['radius'] - r_try) <= 2
+                        for j, other in enumerate(refined)
+                    ):
                         continue
                     res = _eval_cv_circle(obs_f, scx, scy, r_try, cfg, min_fraction=min_f)
                     if res is not None and res[0] > item['score'] and res[5] <= max_overshoot:
@@ -646,7 +661,9 @@ def _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max
     by_center = {}
     for item in refined:
         by_center.setdefault((item['cx'], item['cy']), []).append(item)
-    min_harm_frac = 0.26 if washed_out else 0.35
+    min_harm_frac = 0.24 if washed_out else 0.32
+    min_harm_sup = 7 if washed_out else 14
+    harm_ov = max(max_overshoot, 0.22)
     harmonic_add = []
     for (cx, cy), group in by_center.items():
         radii = sorted(item['radius'] for item in group)
@@ -657,7 +674,7 @@ def _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max
             if step >= 12:
                 half_step = step // 2
                 probe_radii.extend(k * half_step for k in range(1, 9))
-        elif radii[0] >= 7 and group[0]['fraction'] >= 0.35:
+        elif radii[0] >= 7 and group[0]['fraction'] >= 0.32:
             r0 = radii[0]
             probe_radii = [r0 // 2, 2 * r0, 3 * r0, 4 * r0]
         else:
@@ -666,24 +683,170 @@ def _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max
         for r_try in probe_radii:
             if r_try < 5 or r_try > max_rad or any(abs(r_try - er) <= 2 for er in existing_r):
                 continue
-            res = _eval_cv_circle(obs_f, cx, cy, r_try, cfg, min_fraction=min_harm_frac)
-            if res is not None and res[4] >= 15 and res[5] <= max_overshoot:
+            res = _eval_cv_circle(obs_f, cx, cy, r_try, cfg, min_fraction=min_harm_frac, min_support=min_harm_sup)
+            if res is not None and res[4] >= min_harm_sup and res[5] <= harm_ov:
                 harmonic_add.append(_circle_result_dict(res, cx, cy, r_try))
                 existing_r.add(r_try)
     refined.extend(harmonic_add)
 
 
-def _refine_white_layers(observed, layers, scale, cfg, washed_out):
+@lru_cache(maxsize=64)
+def _step_circle_templates(r):
+    """Return cached 4-direction cv2.circle boundary templates and combined border mask."""
+    sz = 2 * r + 3
+    m = np.zeros((sz, sz), np.uint8)
+    cv2.circle(m, (r + 1, r + 1), r, 1, -1)
+    mb = m > 0
+    txp = np.zeros((sz, sz), np.float32); txp[:, 1:] = mb[:, 1:] & ~mb[:, :-1]
+    txn = np.zeros((sz, sz), np.float32); txn[:, :-1] = mb[:, :-1] & ~mb[:, 1:]
+    typ = np.zeros((sz, sz), np.float32); typ[1:, :] = mb[1:, :] & ~mb[:-1, :]
+    tyn = np.zeros((sz, sz), np.float32); tyn[:-1, :] = mb[:-1, :] & ~mb[1:, :]
+    return txp, txn, typ, tyn, txp + txn + typ + tyn
+
+
+def _white_step_edge_maps(obs_f, cfg):
+    """Build 4-direction binary maps of neutral positive white-blend pixel steps."""
+    def _pair_map(a_arr, b_arr):
+        denom = 255.0 - a_arr
+        d_min = denom.min(axis=2)
+        diff = b_arr - a_arr
+        ok = (d_min > 8.0) & (diff.min(axis=2) >= 1.0)
+        al, sp = _median_ptp_axis(diff / np.maximum(denom, 1.0), axis=2)
+        q_sp = np.minimum(0.10, 1.5 / np.maximum(d_min, 1.0))
+        return ok & (al >= 14.0 / 255.0) & (al < cfg.max_white_opacity) & (sp < cfg.max_channel_spread + q_sp)
+
+    h, w = obs_f.shape[:2]
+    sxp = np.zeros((h, w), np.float32); sxp[:, 1:] = _pair_map(obs_f[:, :-1], obs_f[:, 1:])
+    sxn = np.zeros((h, w), np.float32); sxn[:, :-1] = _pair_map(obs_f[:, 1:], obs_f[:, :-1])
+    syp = np.zeros((h, w), np.float32); syp[1:, :] = _pair_map(obs_f[:-1, :], obs_f[1:, :])
+    syn = np.zeros((h, w), np.float32); syn[:-1, :] = _pair_map(obs_f[1:, :], obs_f[:-1, :])
+    return sxp, sxn, syp, syn
+
+
+def _scan_white_step_circles(obs_f, cfg, washed_out):
+    """Detect exact cv2.circle boundaries via directed achromatic white-step matching."""
+    h, w = obs_f.shape[:2]
+    side = min(h, w)
+    if side < 12:
+        return []
+    r_min, r_max = max(5, round(side * 0.12)), min(round(max(h, w) * 1.15), 48)
+    if r_max < r_min:
+        return []
+    sxp, sxn, syp, syn = _white_step_edge_maps(obs_f, cfg)
+    if float(sxp.sum() + sxn.sum() + syp.sum() + syn.sum()) < 20.0:
+        return []
+    pad = min(r_max, max(h, w) // 2 + 4)
+    padded = [cv2.copyMakeBorder(m, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0) for m in (sxp, sxn, syp, syn)]
+    in_im = cv2.copyMakeBorder(np.ones((h, w), np.float32), pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+    cands = []
+    min_h, min_fr = (10.0, 0.25) if washed_out else (13.0, 0.34)
+    for r in range(r_min, r_max + 1):
+        txp, txn, typ, tyn, t_all = _step_circle_templates(r)
+        if txp.shape[0] > padded[0].shape[0] or txp.shape[1] > padded[0].shape[1]:
+            break
+        hits = sum(cv2.matchTemplate(pm, tm, cv2.TM_CCORR) for pm, tm in zip(padded, (txp, txn, typ, tyn)))
+        tot = cv2.matchTemplate(in_im, t_all, cv2.TM_CCORR)
+        frac = hits / np.maximum(tot, 1.0)
+        ok = (hits >= min_h) & (tot >= 16.0) & (frac >= min_fr)
+        if not np.any(ok):
+            continue
+        sc = np.where(ok, frac * np.sqrt(np.maximum(hits, 0.0)), 0.0)
+        pys, pxs = np.where((sc > 0) & (sc == cv2.dilate(sc, np.ones((5, 5), np.uint8))))
+        for py, px in zip(pys, pxs):
+            cands.append((float(sc[py, px]), int(px) - pad + r + 1, int(py) - pad + r + 1, r))
+    cands.sort(reverse=True)
+    verified = []
+    min_vf, min_vs = (0.26, 10) if washed_out else (0.36, 12)
+    for _, cx, cy, r in cands[:28]:
+        if any(np.hypot(cx - v['cx'], cy - v['cy']) <= 2 and abs(r - v['radius']) <= 2 for v in verified):
+            continue
+        res = _eval_cv_circle(obs_f, cx, cy, r, cfg, min_fraction=min_vf, min_support=min_vs)
+        if res is not None and res[5] <= 0.22:
+            verified.append(_circle_result_dict(res, cx, cy, r))
+    return verified
+
+
+def _append_white_step_hits(obs_f, sample, scale, refined, cfg, washed_out, max_ov, max_rad):
+    """Supplement refined layers with directed white-step matched circles when needed."""
+    h, w = obs_f.shape[:2]
+    side = min(h, w)
+    if not (max(h, w) <= 84 or refined or washed_out):
+        return
+    step_obs = obs_f if scale == 1 else sample.astype(np.float32)
+    step_hits = _scan_white_step_circles(step_obs, cfg, washed_out)
+    if scale < 1.0:
+        native_hits = []
+        for hi in step_hits:
+            nx, ny, nr = round(hi['cx'] / scale), round(hi['cy'] / scale), round(hi['radius'] / scale)
+            res = _eval_cv_circle(obs_f, nx, ny, nr, cfg, min_fraction=0.26)
+            if res is not None and res[5] <= 0.22:
+                native_hits.append(_circle_result_dict(res, nx, ny, nr))
+        step_hits = native_hits
+    confirmed_base = len(refined) >= 2
+    added = False
+    for sh in step_hits:
+        if any(np.hypot(sh['cx'] - r['cx'], sh['cy'] - r['cy']) <= 2 and abs(sh['radius'] - r['radius']) <= 2 for r in refined):
+            continue
+        neutral = float(sh['alpha_bgr'].min() / max(float(sh['alpha_bgr'].max()), 1e-6))
+        if confirmed_base:
+            keep = sh['fraction'] >= 0.42 and sh['support'] >= 24 and sh['overshoot'] <= 0.16 and neutral >= 0.72
+        elif washed_out:
+            keep = sh['radius'] >= side * 0.22 and sh['fraction'] >= 0.34 and sh['support'] >= 14 and sh['overshoot'] <= 0.12 and neutral >= 0.72
+        else:
+            keep = sh['fraction'] >= 0.50 and sh['support'] >= 26 and sh['overshoot'] <= 0.21 and neutral >= 0.74
+        if keep:
+            refined.append(sh)
+            added = True
+    if (added or step_hits) and refined:
+        _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_ov, max_rad)
+
+
+def _dedup_refined_circles(items, height, width):
+    """Deduplicate Stage-1 circles geometrically and suppress overlapping Stage-2 step aliases."""
+    cross3 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.uint8)
+    k3 = np.ones((3, 3), np.uint8)
+    dedup, bms = [], []
+    for item in sorted(
+        items,
+        key=lambda d: (not d.get('_from_step', False), d['fraction'] - d['overshoot'], d['support']),
+        reverse=True,
+    ):
+        from_step = item.pop('_from_step', False)
+        if any(np.hypot(item['cx'] - p['cx'], item['cy'] - p['cy']) <= 2 and abs(item['radius'] - p['radius']) <= 1 for p in dedup):
+            continue
+        u = item['mask'].astype(np.uint8)
+        bm = (u & (1 - cv2.erode(u, cross3, borderType=cv2.BORDER_CONSTANT, borderValue=1))) > 0
+        if from_step and bm.any():
+            occ = np.zeros((height, width), np.uint8)
+            has_sim = False
+            for prior, p_dil in zip(dedup, bms):
+                if abs(prior['alpha'] - item['alpha']) < 0.075:
+                    occ |= p_dil
+                    has_sim = True
+            if has_sim and float(occ[bm].mean()) > 0.30:
+                continue
+        dedup.append(item)
+        bms.append(cv2.dilate(bm.astype(np.uint8), k3))
+    return dedup
+
+
+def _refine_white_layers(observed, layers, scale, cfg, washed_out, sample=None):
     """Snap coarse circle candidates onto exact native-res cv2.circle boundaries."""
     obs_f = observed.astype(np.float32)
     height, width = obs_f.shape[:2]
     max_rad = round(max(height, width) * 1.7)
     min_f = min(cfg.min_boundary_fraction, 0.16)
-    max_overshoot = 0.22 if washed_out else 0.14
+    max_overshoot = 0.22 if washed_out else 0.16
     span = 3 if washed_out else 2
-    refined = [b for b in (_snap_circle_to_grid(obs_f, row, scale, span, cfg, min_f, max_overshoot) for row in layers) if b]
-    _align_concentric_centers(obs_f, refined, cfg, min_f, max_overshoot)
-    _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max_rad)
+    refined = []
+    if layers:
+        refined = [b for b in (_snap_circle_to_grid(obs_f, row, scale, span, cfg, min_f, max_overshoot) for row in layers) if b]
+        _align_concentric_centers(obs_f, refined, cfg, min_f, max_overshoot)
+        _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max_rad)
+    n_stage1 = len(refined)
+    _append_white_step_hits(obs_f, sample if sample is not None else observed, scale, refined, cfg, washed_out, max_overshoot, max_rad)
+    for item in refined[n_stage1:]:
+        item['_from_step'] = True
 
     center_counts = Counter((item['cx'], item['cy']) for item in refined)
     clean_refined = [
@@ -691,11 +854,7 @@ def _refine_white_layers(observed, layers, scale, cfg, washed_out):
         if not (center_counts[(item['cx'], item['cy'])] == 1 and item['fraction'] < 0.85
                 and float(item['alpha_bgr'].min() / max(float(item['alpha_bgr'].max()), 1e-6)) < 0.62)
     ]
-    dedup = []
-    for item in sorted(clean_refined, key=lambda d: (d['fraction'] - d['overshoot'], d['support']), reverse=True):
-        if not any(np.hypot(item['cx'] - p['cx'], item['cy'] - p['cy']) <= 2 and abs(item['radius'] - p['radius']) <= 1 for p in dedup):
-            dedup.append(item)
-    return dedup
+    return _dedup_refined_circles(clean_refined, height, width)
 
 
 @lru_cache(maxsize=1)
@@ -909,19 +1068,37 @@ def _select_white_layers(sample, cfg, *, observed=None, scale=1.0):
     return layers, washed_out
 
 
-def _build_white_transmission(observed, layers, scale, cfg, washed_out):
+def _filter_accepted_circles(refined, cfg, washed_out):
+    """Apply concentric, solo, and strong non-concentric multi-disc acceptance gates."""
+    has_conc = any(v >= 2 for v in Counter((i['cx'], i['cy']) for i in refined).values())
+    if washed_out or not cfg.require_concentric_pair or has_conc:
+        return refined
+    if len(refined) < 2:
+        ok = any(i['fraction'] >= 0.72 and i['overshoot'] <= 0.06 and i['support'] >= 40 for i in refined)
+        return refined if ok else None
+    strong = [
+        i for i in refined
+        if i['fraction'] >= 0.52 and i['support'] >= 28 and i['overshoot'] <= 0.21
+        and float(i['alpha_bgr'].min() / max(float(i['alpha_bgr'].max()), 1e-6)) >= 0.74
+    ]
+    has_sharp = any(i['fraction'] >= 0.65 and i['overshoot'] <= 0.06 and i['support'] >= 28 for i in strong)
+    has_two_big = sum(1 for i in strong if i['support'] >= 35 and i['fraction'] >= 0.52) >= 2
+    return strong if (len(strong) >= 2 and (has_sharp or has_two_big)) else None
+
+
+def _build_white_transmission(observed, layers, scale, cfg, washed_out, sample=None):
     """Build per-pixel transmission `T`, confidence map, and layer union mask."""
     height, width = observed.shape[:2]
     T = np.ones((height, width, 3), np.float32)
     confidence = np.zeros((height, width), np.float32)
     union = np.zeros((height, width), bool)
     if cfg.refine_exact_circle:
-        refined = _refine_white_layers(observed, layers, scale, cfg, washed_out)
+        refined = _refine_white_layers(observed, layers, scale, cfg, washed_out, sample=sample)
         if not refined:
             return None
-        if not washed_out and cfg.require_concentric_pair and len(refined) < 2:
-            if not any(i['fraction'] >= 0.72 and i['overshoot'] <= 0.06 and i['support'] >= 40 for i in refined):
-                return None
+        refined = _filter_accepted_circles(refined, cfg, washed_out)
+        if not refined:
+            return None
         for item in refined:
             sel = item['mask']
             T[sel] *= (1.0 - item['alpha_bgr'])[None, :]
@@ -993,9 +1170,9 @@ def remove_white_circles(observed, *, config=None, **overrides):
         interpolation=cv2.INTER_AREA,
     )
     layers, washed_out = _select_white_layers(sample, cfg, observed=observed, scale=scale)
-    if not layers:
+    if not layers and not (cfg.refine_exact_circle and (max(height, width) <= 84 or washed_out)):
         return observed.copy()
-    built = _build_white_transmission(observed, layers, scale, cfg, washed_out)
+    built = _build_white_transmission(observed, layers, scale, cfg, washed_out, sample=sample)
     if built is None:
         return observed.copy()
     T, confidence, union = built
@@ -1758,7 +1935,7 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=
     if len(cand_y) == 0:
         return 0
     unlocked = 0
-    for idx in np.argsort(-corr[cand_y, cand_x]):
+    for idx in np.argsort(-corr[cand_y, cand_x])[:36]:
         fy, fx = int(cand_y[idx]) - pad_y, int(cand_x[idx]) - pad_x
         ry0_c, ry1_c, rx0_c, rx1_c = max(0, fy), min(h, fy + kh), max(0, fx), min(w, fx + kw)
         if ry1_c <= ry0_c or rx0_c >= rx1_c:
@@ -1775,6 +1952,135 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=
             _apply_incremental_drop(cur_f, mask, cur_blur, best_f)
             unlocked += 1
     return unlocked
+
+
+def _textured_tv_metrics(patch, dk_m, amp_med):
+    """Measure full-patch and two-sided TV reduction (including >=214 clipped pixels)."""
+    patch_after = np.clip(patch - amp_med * dk_m[:, :, None], 0.0, 255.0)
+    dy_k, dx_k = dk_m[1:, :] - dk_m[:-1, :], dk_m[:, 1:] - dk_m[:, :-1]
+    my, mx = np.abs(dy_k) > 0.05, np.abs(dx_k) > 0.05
+    dk = np.concatenate([dy_k[my], dx_k[mx]])
+    if len(dk) < 8:
+        return None
+    dim_all = np.concatenate([(patch[1:] - patch[:-1])[my], (patch[:, 1:] - patch[:, :-1])[mx]], axis=0)
+    dim_aft = np.concatenate([(patch_after[1:] - patch_after[:-1])[my], (patch_after[:, 1:] - patch_after[:, :-1])[mx]], axis=0)
+    tv_all_b, tv_all_a = float(np.abs(dim_all).mean()), float(np.abs(dim_aft).mean())
+    rat_all = tv_all_a / max(tv_all_b, 1e-6)
+    if tv_all_b < 8.0 or rat_all > 0.64:
+        return None
+    pos_e, neg_e = dk > 0, dk < 0
+    if int(pos_e.sum()) < 3 or int(neg_e.sum()) < 3:
+        return None
+    rat_pos = float(np.abs(dim_aft[pos_e]).mean()) / max(float(np.abs(dim_all[pos_e]).mean()), 1.0)
+    rat_neg = float(np.abs(dim_aft[neg_e]).mean()) / max(float(np.abs(dim_all[neg_e]).mean()), 1.0)
+    if max(rat_pos, rat_neg) > 0.84:
+        return None
+    hi = np.concatenate([
+        np.maximum(patch[1:], patch[:-1]).max(axis=2)[my],
+        np.maximum(patch[:, 1:], patch[:, :-1]).max(axis=2)[mx],
+    ])
+    return dk, dim_all, hi, tv_all_b, tv_all_a, rat_all, rat_pos, rat_neg
+
+
+def _fit_textured_drop(cur_f, mask, cur_blur, x0, y0, line_off, amp_med, res_p):
+    """Score adding a drop over high-contrast sign markings or >=214-clipped overlap clusters."""
+    h, w = cur_f.shape[:2]
+    delta = _incremental_drop_delta(mask, cur_blur, x0, y0, line_off, h, w)
+    if delta is None:
+        return None
+    ry0, ry1, rx0, rx1, py_n, px_n, dk_m = delta
+    patch = cur_f[ry0:ry1, rx0:rx1]
+    act = dk_m > 0.05
+    rest = patch[act] - amp_med * dk_m[act, None]
+    if float(rest.min()) < -4.0 or float((rest < 0.0).mean()) > 0.03:
+        return None
+    core = dk_m >= 0.22
+    if int(core.sum()) < 4:
+        return None
+    res_sub = res_p[ry0:ry1, rx0:rx1]
+    exp_core = amp_med * dk_m[core]
+    res_core = res_sub[core]
+    res_rat = float(res_core.mean() / max(float(exp_core.mean()), 1e-6))
+    core_cov = float((res_core >= np.minimum(0.45 * exp_core, 35.0)).mean())
+    if res_rat < 0.56 or core_cov < 0.50 or float(res_core.max()) < 65.0:
+        return None
+    tv = _textured_tv_metrics(patch, dk_m, amp_med)
+    if tv is None:
+        return None
+    dk, dim_all, hi, tv_all_b, tv_all_a, rat_all, rat_pos, rat_neg = tv
+    unc = hi < 214.0
+    if int(unc.sum()) < 8:
+        return None
+    dk_u, dim_u = dk[unc], dim_all[unc]
+    if float(((dim_u * np.sign(dk_u)[:, None]).min(axis=1) >= 8.0).mean()) < 0.60:
+        return None
+    a_ch = np.array([_fast_median_1d(dim_u[:, c] / dk_u) for c in range(3)])
+    a_med, a_spread = float(np.median(a_ch)), float(a_ch.max() - a_ch.min())
+    hi_amp_cap = amp_med + (95.0 if res_rat >= 1.25 else 58.0)
+    if not (amp_med - 52.0 <= a_med <= hi_amp_cap) or a_spread > 44.0:
+        return None
+    clip_m = patch.max(axis=2) >= 214.0
+    eff_res_after = np.where(clip_m, np.maximum(res_sub - amp_med * dk_m, 0.0), np.abs(res_sub - amp_med * dk_m))
+    res_gain = float(res_sub.sum() - eff_res_after.sum())
+    strong_tv = rat_all <= 0.45 and max(rat_pos, rat_neg) <= 0.50 and abs(a_med - amp_med) <= 25.0 and a_spread <= 25.0
+    if not strong_tv and (res_gain < 200.0 or core_cov < 0.66):
+        return None
+    return dict(
+        x0=x0, y0=y0, A=amp_med, score=(tv_all_b - tv_all_a) * len(dk) + 0.4 * max(res_gain, 0.0),
+        py_new=py_n, px_new=px_n, dk_map=dk_m, roi=(ry0, ry1, rx0, rx1),
+    )
+
+
+def _peel_textured_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res):
+    """Peel remaining confirmed-template drops sitting over sign edges or 217-clipped clusters."""
+    h, w = cur_f.shape[:2]
+    kernel, line_off = entry[0], entry[7]
+    kh, kw = kernel.shape
+    pad_y, pad_x, x_shift, y_shift = kh, kw, 1 + max(0, -dx), 1
+    ly, lx = line_off
+    k_thr = 0.16 * amp_med * float(kernel.sum())
+    total = 0
+    for _pass in range(5):
+        res_p = np.minimum(_estimate_drop_residual(cur_f), orig_res)
+        if float(res_p.max()) < 65.0:
+            break
+        res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
+        r_sum = cv2.matchTemplate(res_b, kernel, cv2.TM_CCORR)
+        cand_y, cand_x = np.where((r_sum == cv2.dilate(r_sum, np.ones((3, 3), np.uint8))) & (r_sum >= k_thr))
+        if len(cand_y) == 0:
+            break
+        applied, tried = 0, set()
+        for idx in np.argsort(-r_sum[cand_y, cand_x])[:10]:
+            fy, fx = int(cand_y[idx]) - pad_y, int(cand_x[idx]) - pad_x
+            ry0_c, ry1_c, rx0_c, rx1_c = max(0, fy), min(h, fy + kh), max(0, fx), min(w, fx + kw)
+            if ry1_c <= ry0_c or rx1_c <= rx0_c or float(res_p[ry0_c:ry1_c, rx0_c:rx1_c].max()) < 65.0:
+                continue
+            bx, by, best = fx + x_shift, fy + y_shift, None
+            for oy in (0, -1, 1, -2, 2):
+                for ox in (0, -1, 1, -2, 2):
+                    pt = (bx + ox, by + oy)
+                    if pt in tried:
+                        continue
+                    tried.add(pt)
+                    py, px = pt[1] + ly, pt[0] + lx
+                    inb = (py >= 0) & (py < h) & (px >= 0) & (px < w)
+                    if int(inb.sum()) < 3:
+                        continue
+                    py, px = py[inb], px[inb]
+                    nm = mask[py, px] == 0.0
+                    if int(nm.sum()) < 2 or float(res_p[py[nm], px[nm]].mean()) < 38.0:
+                        continue
+                    fit = _fit_textured_drop(cur_f, mask, cur_blur, pt[0], pt[1], line_off, amp_med, res_p)
+                    if fit is not None and (best is None or fit['score'] > best['score']):
+                        best = fit
+            if best is not None:
+                _apply_incremental_drop(cur_f, mask, cur_blur, best)
+                applied += 1
+                total += 1
+        if applied == 0:
+            break
+        total += _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, orig_res=orig_res)
+    return total
 
 
 def remove_white_drops(observed, *, config=None, **overrides):
@@ -1829,6 +2135,8 @@ def remove_white_drops(observed, *, config=None, **overrides):
         peeled += unlocked
         if unlocked == 0:
             break
+    if peeled >= cfg.min_drops:
+        peeled += _peel_textured_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg, res)
     if peeled >= cfg.min_drops and int(mask.sum()) >= 10 and cfg.restore_brightness_factor < 1.0:
         cur_f = np.clip((cur_f + 0.5) / cfg.restore_brightness_factor - 0.5, 0.0, 255.0)
     return np.rint(cur_f).astype(np.uint8)
@@ -1979,6 +2287,25 @@ def standardize_lighting(
     elif m_y > bright_threshold:
         bgr_f = _darken_bright_exposure(bgr_f, y, m_y, bright_threshold, max_bright_gamma)
     return np.clip(np.rint(bgr_f), 0, 255).astype(np.uint8)
+
+
+def compress_bright_ceiling(img_bgr, *, mean_start=148.0, target_mean_cap=164.0, white_floor=198.0):
+    """Smoothly lower glaring post-CLAHE white ceilings while keeping dark sign colors rich."""
+    if not (0.0 < mean_start < target_mean_cap < 255.0) or not (120.0 <= white_floor < 255.0):
+        raise ValueError("Invalid bounds for compress_bright_ceiling.")
+    bgr_f = img_bgr.astype(np.float32)
+    y = _luma_rec601(bgr_f)
+    m_y = float(y.mean())
+    if m_y <= mean_start:
+        return img_bgr.copy()
+    target_m = mean_start + (target_mean_cap - mean_start) * float(np.tanh((m_y - mean_start) / 36.0))
+    w_y = 0.15 + 0.85 * ((y / 255.0) ** 1.35)
+    denom = float((y * w_y).mean())
+    if denom < 1e-3:
+        return img_bgr.copy()
+    k = float(np.clip((m_y - target_m) / denom, 0.0, (255.0 - white_floor) / 255.0))
+    scale = 1.0 - k * w_y
+    return np.clip(np.rint(bgr_f * scale[:, :, None]), 0, 255).astype(np.uint8)
 
 
 def enhance_dark_sign(
