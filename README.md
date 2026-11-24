@@ -223,11 +223,11 @@ is a small detail). Classifier tuning is saturated; further gains must come from
 
 | Issue | Owner | Risk |
 |---|---|---|
-| `Optional` is used but not imported in `feature_extraction/config.py` (fails on Python 3.13) | C | Zero score |
+| `Optional` is used but not imported in `feature_extraction/config.py` (fails on Python 3.13) | Abd Al-Rahman Khaled | Zero score |
 | How `predict.py` finds the `traffic_sign` package when the clone folder has another name | All | Zero score |
-| `extract_features_batch` ignores the mask | C | Silent wrong features |
-| `feat/preprocess` (overlay cleanup) not merged; import style differs from `main` | A | Merge friction |
-| Team notebooks should read `folds.json` instead of building their own folds | B | Numbers not comparable |
+| `extract_features_batch` ignores the mask | Abd Al-Rahman Khaled | Silent wrong features |
+| `feat/preprocess` (overlay cleanup) not merged; import style differs from `main` | Abd Al-Rahman Essam | Merge friction |
+| Team notebooks should read `folds.json` instead of building their own folds | Yousef Wael | Numbers not comparable |
 
 ## 14. Troubleshooting
 

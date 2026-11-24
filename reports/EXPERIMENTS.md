@@ -20,3 +20,4 @@
 | 16 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | C=0.1, class_weight=balanced, max_iter=10000 | 0.9619 ± 0.0139 | 0.9622 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | C sweep |
 | 17 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | class_weight=balanced, max_iter=10000 | 0.9619 ± 0.0139 | 0.9622 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | C sweep |
 | 18 | 2026-11-22 | aaccc0f | hog_hist | svm | - | C=100, class_weight=balanced | 0.9651 ± 0.0153 | 0.9656 | 0.61 / 0.96 / 0.98 / 1.00 / 0.99 | 0.44 | C sweep |
+| 19 | 2026-11-24 | 7cfe0b0 | hog_hist | lr | - | class_weight=balanced, max_iter=2000 | 0.9721 ± 0.0106 | 0.9723 | 0.78 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | main after merges, baseline check |
