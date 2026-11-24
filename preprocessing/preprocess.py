@@ -560,9 +560,11 @@ def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
     if not pairs_in:
         return None
     pin, pout = np.vstack(pairs_in), np.vstack(pairs_out)
+    n_total = len(pin)
     denom = 255.0 - pout
     usable = denom.min(axis=1) > 8.0
-    if int(usable.sum()) < 10:
+    n_usable = int(usable.sum())
+    if n_usable < 10:
         return None
     pin, pout, denom = pin[usable], pout[usable], denom[usable]
     diff = pin - pout
@@ -582,7 +584,9 @@ def _eval_cv_circle(obs_f, cx, cy, radius, cfg, min_fraction=None):
         return None
     overshoot = float((diff.min(axis=1) < 0).mean())
     alpha_bgr = np.clip(np.median(ratio[cluster], axis=0), 0.0, cfg.max_white_opacity).astype(np.float32)
-    return fraction - 1.5 * overshoot + 0.001 * support, _fast_median_1d(a[cluster]), alpha_bgr, fraction, support, overshoot, mask
+    usable_ratio = n_usable / max(1, n_total)
+    score = fraction * (0.55 + 0.45 * usable_ratio) - 1.5 * overshoot + 0.002 * support
+    return score, _fast_median_1d(a[cluster]), alpha_bgr, fraction, support, overshoot, mask
 
 
 def _circle_result_dict(res, cx, cy, r_try):
@@ -642,6 +646,9 @@ def _complete_harmonic_rings(obs_f, refined, cfg, washed_out, max_overshoot, max
             diffs = [b - a for a, b in zip(radii, radii[1:]) if b - a >= 5]
             step = min(diffs + [radii[0]]) if diffs else radii[0]
             probe_radii = [k * step for k in range(1, 6)]
+            if step >= 12:
+                half_step = step // 2
+                probe_radii.extend(k * half_step for k in range(1, 9))
         elif radii[0] >= 7 and group[0]['fraction'] >= 0.35:
             r0 = radii[0]
             probe_radii = [r0 // 2, 2 * r0, 3 * r0, 4 * r0]
@@ -702,72 +709,81 @@ def _flare_templates():
     return tuple(templates)
 
 
+def _inb_mask_1d(start, limit, length):
+    """Return boolean mask of length `length` where `start + idx` lies in `[0, limit)`."""
+    mask = np.ones(length, bool)
+    if start < 0:
+        mask[:-start] = False
+    if start + length > limit:
+        mask[limit - start:] = False
+    return mask
+
+
 def _scan_flare_grid(out, rad, pairs, cfg):
-    """Vectorized grid scan returning candidate centers `(cy, cx)` for small white flares."""
+    """Vectorized grid scan returning candidate centers and boundary arrays for small white flares."""
     height, width = out.shape[:2]
-    gh, gw, n_p = height - 2 * rad, width - 2 * rad, len(pairs)
+    is_cross = rad == 1
+    cy_off = 0 if is_cross else rad
+    gh, gw = (height, width) if is_cross else (height - 2 * rad, width - 2 * rad)
     if gh <= 0 or gw <= 0:
         return None
-    pad = 1
-    out_pad = np.empty((height + 2 * pad, width + 2 * pad, 3), dtype=out.dtype)
+    pad = 2 if is_cross else 1
+    out_pad = np.zeros((height + 2 * pad, width + 2 * pad, 3), dtype=out.dtype)
     out_pad[pad:pad + height, pad:pad + width] = out
+    n_p = len(pairs)
     pin_all = np.empty((gh, gw, n_p, 3), dtype=np.float32)
     pout_all = np.empty((gh, gw, n_p, 3), dtype=np.float32)
     inb_all = np.zeros((gh, gw, n_p), dtype=bool)
     for k, (dy, dx, ny, nx) in enumerate(pairs):
-        pin_all[:, :, k, :] = out[rad + dy:rad + dy + gh, rad + dx:rad + dx + gw]
-        pout_all[:, :, k, :] = out_pad[rad + ny + pad:rad + ny + pad + gh, rad + nx + pad:rad + nx + pad + gw]
-        oy_min, oy_max = rad + ny, rad + ny + gh - 1
-        ox_min, ox_max = rad + nx, rad + nx + gw - 1
-        ym, xm = np.ones(gh, bool), np.ones(gw, bool)
-        if oy_min < 0:
-            ym[:-oy_min] = False
-        if oy_max >= height:
-            ym[height - oy_min:] = False
-        if ox_min < 0:
-            xm[:-ox_min] = False
-        if ox_max >= width:
-            xm[width - ox_min:] = False
-        inb_all[:, :, k] = ym[:, None] & xm[None, :]
+        pin_all[:, :, k, :] = out_pad[cy_off + dy + pad:cy_off + dy + pad + gh, cy_off + dx + pad:cy_off + dx + pad + gw]
+        pout_all[:, :, k, :] = out_pad[cy_off + ny + pad:cy_off + ny + pad + gh, cy_off + nx + pad:cy_off + nx + pad + gw]
+        inb_all[:, :, k] = (
+            (_inb_mask_1d(cy_off + dy, height, gh) & _inb_mask_1d(cy_off + ny, height, gh))[:, None]
+            & (_inb_mask_1d(cy_off + dx, width, gw) & _inb_mask_1d(cy_off + nx, width, gw))[None, :]
+        )
     denom = 255.0 - pout_all
     usable = inb_all & (denom.min(axis=-1) > 10.0)
     n_usable = usable.sum(axis=-1)
-    min_pairs = 6 if rad == 1 else 12
-    min_frac = 0.58 if rad == 1 else 0.70
+    min_pairs, min_frac = (4, 0.60) if is_cross else (12, 0.70)
     if not np.any(n_usable >= min_pairs):
         return None
     diff = pin_all - pout_all
-    ratio = diff / np.where(usable[..., None], denom, 1.0)
-    pa_all, ps_all = _median_ptp_axis(ratio, axis=-1)
-    ok_all = (
-        usable
-        & (pa_all >= 0.08) & (pa_all <= cfg.max_white_opacity)
-        & (ps_all < cfg.max_channel_spread + 0.06) & (diff.min(axis=-1) >= 4.0)
-    )
-    ok_frac = ok_all.sum(axis=-1) / np.maximum(n_usable, 1)
-    cys, cxs = np.where((n_usable >= min_pairs) & (ok_frac >= min_frac))
-    return cys, cxs, usable, pa_all, ok_all, pin_all, pout_all, min_frac
+    pa_all, ps_all = _median_ptp_axis(diff / np.where(usable[..., None], denom, 1.0), axis=-1)
+    max_a, spread_pad = (0.99, 0.08) if is_cross else (cfg.max_white_opacity, 0.06)
+    ok_all = usable & (pa_all >= 0.08) & (pa_all <= max_a) & (ps_all < cfg.max_channel_spread + spread_pad) & (diff.min(axis=-1) >= 4.0)
+    cys, cxs = np.where((n_usable >= min_pairs) & (ok_all.sum(axis=-1) / np.maximum(n_usable, 1) >= min_frac))
+    return cys, cxs, usable, pa_all, ok_all, pin_all, pout_all, min_frac, cy_off
 
 
 def _verify_flare_candidate(out, in_pts, cy, cx, pa_arr, ok, pin_arr, pout_arr, min_frac, cfg):
-    """Run mode clustering, underflow safety, and edge residual reduction checks for one flare."""
-    hist, bins = np.histogram(pa_arr[ok], bins=np.arange(0, 0.901, 0.04))
+    """Run mode clustering, underflow safety, and residual reduction checks for one small flare."""
+    height, width = out.shape[:2]
+    ys, xs = cy + in_pts[:, 0], cx + in_pts[:, 1]
+    keep = (ys >= 0) & (ys < height) & (xs >= 0) & (xs < width)
+    ys, xs = ys[keep], xs[keep]
+    if len(ys) < 2:
+        return None
+    hist, bins = np.histogram(pa_arr[ok], bins=np.arange(0, 1.001, 0.04))
     idx_h = int(np.argmax(hist))
-    inliers = ok & (np.abs(pa_arr - 0.5 * (bins[idx_h] + bins[idx_h + 1])) < 0.075)
+    inliers = ok & (np.abs(pa_arr - 0.5 * (bins[idx_h] + bins[idx_h + 1])) < 0.08)
     if inliers.mean() < min_frac:
         return None
     a_med = _fast_median_1d(pa_arr[inliers])
-    T = 1.0 - a_med
-    ys, xs = cy + in_pts[:, 0], cx + in_pts[:, 1]
-    if np.any((out[ys, xs] - 255.0 * a_med) / T < cfg.underflow_floor):
-        return None
-    rest_edge = np.clip((pin_arr - 255.0 * a_med) / T, 0, 255)
     err_before = float(np.mean(np.abs(pin_arr - pout_arr)))
-    err_after = float(np.mean(np.abs(rest_edge - pout_arr)))
-    if err_after >= err_before * 0.78:
+    if a_med <= cfg.max_white_opacity:
+        T = 1.0 - a_med
+        if np.any((out[ys, xs] - 255.0 * a_med) / T < cfg.underflow_floor):
+            return None
+        rest_edge = np.clip((pin_arr - 255.0 * a_med) / T, 0, 255)
+        err_after = float(np.mean(np.abs(rest_edge - pout_arr)))
+        if err_after >= err_before * 0.78:
+            return None
+        return float(inliers.mean()) + (err_before - err_after) / 40.0, a_med, ys, xs, None
+    if inliers.mean() < 0.72 or len(pout_arr) < 4:
         return None
-    score = float(inliers.mean()) + (err_before - err_after) / 40.0
-    return score, a_med, in_pts, cy, cx
+    fill = np.median(pout_arr, axis=0)
+    err_after = float(np.mean(np.abs(fill[None, :] - pout_arr)))
+    return (float(inliers.mean()) + (err_before - err_after) / 40.0, a_med, ys, xs, fill) if err_after < err_before * 0.50 else None
 
 
 def _remove_small_white_flares(img_f, cfg):
@@ -783,11 +799,11 @@ def _remove_small_white_flares(img_f, cfg):
             scan = _scan_flare_grid(out, rad, pairs, cfg)
             if scan is None:
                 continue
-            cys, cxs, usable, pa_all, ok_all, pin_all, pout_all, min_frac = scan
+            cys, cxs, usable, pa_all, ok_all, pin_all, pout_all, min_frac, cy_off = scan
             for iy, ix in zip(cys, cxs):
                 u = usable[iy, ix]
                 cand = _verify_flare_candidate(
-                    out, in_pts, int(iy) + rad, int(ix) + rad,
+                    out, in_pts, int(iy) + cy_off, int(ix) + cy_off,
                     pa_all[iy, ix, u].astype(np.float64), ok_all[iy, ix, u],
                     pin_all[iy, ix, u], pout_all[iy, ix, u], min_frac, cfg,
                 )
@@ -798,14 +814,16 @@ def _remove_small_white_flares(img_f, cfg):
         found.sort(key=lambda item: item[0], reverse=True)
         used = np.zeros((height, width), bool)
         applied = 0
-        for _, a_med, in_pts, cy, cx in found:
-            ys, xs = cy + in_pts[:, 0], cx + in_pts[:, 1]
+        for _, a_med, ys, xs, fill in found:
             if np.any(used[ys, xs]):
                 continue
-            rest = (out[ys, xs] - 255.0 * a_med) / (1.0 - a_med)
-            if np.any(rest < cfg.underflow_floor):
-                continue
-            out[ys, xs] = np.clip(rest, 0, 255)
+            if fill is not None:
+                out[ys, xs] = fill
+            else:
+                rest = (out[ys, xs] - 255.0 * a_med) / (1.0 - a_med)
+                if np.any(rest < cfg.underflow_floor):
+                    continue
+                out[ys, xs] = np.clip(rest, 0, 255)
             used[ys, xs] = True
             applied += 1
         if applied == 0:
@@ -818,13 +836,28 @@ def _secondary_white_layers(base, all_layers):
     chosen_ids = {id(row) for row in base}
     selected = list(base)
     for row in all_layers:
-        if id(row) not in chosen_ids and ((row['fraction'] >= 0.45 and row['support'] >= 35) or (row['fraction'] >= 0.65 and row['support'] >= 20)):
+        if id(row) not in chosen_ids and ((row['fraction'] >= 0.40 and row['support'] >= 28) or (row['fraction'] >= 0.60 and row['support'] >= 18)):
             selected.append(row)
     return selected
 
 
-def _select_white_layers(sample, cfg):
-    """Select concentric glare pairs, standalone discs, secondary discs, or washed-out discs."""
+def _has_harmonic_white_partner(obs_f, row, scale, cfg):
+    """Verify whether a solo candidate disc has an exact concentric harmonic partner ring."""
+    gx, gy, gr = round(row['cx'] / scale), round(row['cy'] / scale), round(row['radius'] / scale)
+    max_rad = round(max(obs_f.shape[:2]) * 1.7)
+    for r_try in (2 * gr, gr // 2, 3 * gr):
+        if r_try < 5 or r_try > max_rad or abs(r_try - gr) < 4:
+            continue
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                res = _eval_cv_circle(obs_f, gx + dx, gy + dy, r_try, cfg, min_fraction=0.50)
+                if res is not None and res[4] >= 14 and res[5] <= 0.08:
+                    return True
+    return False
+
+
+def _select_white_layers(sample, cfg, *, observed=None, scale=1.0):
+    """Select concentric glare pairs, harmonic/solo discs, secondary discs, or washed-out discs."""
     sh, sw = sample.shape[:2]
     side = min(sh, sw)
     washed_out = cfg.washed_out_floor < 256.0 and float(np.percentile(sample.min(axis=2), 5)) >= cfg.washed_out_floor
@@ -837,18 +870,28 @@ def _select_white_layers(sample, cfg):
         row for row in all_layers
         if np.clip((row['fraction'] - 0.25) / cfg.full_removal_fraction_span, 0, 1) >= cfg.min_certainty
     ]
+    qual_ids = {id(row) for row in qualified}
+    center_tol, min_outer_r = max(2.5, side * 0.06), max(8.0, side * 0.10)
     concentric = [
-        row for row in qualified if any(
-            other is not row and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy']) <= max(2, side * 0.06)
-            and abs(row['radius'] - other['radius']) > 1.5 and max(row['radius'], other['radius']) >= side * 0.18
-            for other in qualified
+        row for row in all_layers
+        if row['fraction'] >= 0.22 and any(
+            other is not row and other['fraction'] >= 0.22
+            and (id(row) in qual_ids or id(other) in qual_ids)
+            and np.hypot(row['cx'] - other['cx'], row['cy'] - other['cy']) <= center_tol
+            and abs(row['radius'] - other['radius']) > 1.5
+            and max(row['radius'], other['radius']) >= min_outer_r
+            for other in all_layers
         )
     ]
     high_conf_solo = [r for r in all_layers if r['fraction'] >= 0.70 and r['support'] >= 40 and r['radius'] >= side * 0.18] if cfg.allow_secondary_discs else []
+    harmonic_solo = []
+    if not concentric and not high_conf_solo and cfg.allow_secondary_discs:
+        obs_f = (sample if observed is None else observed).astype(np.float32)
+        harmonic_solo = [r for r in all_layers if r['fraction'] >= 0.50 and r['support'] >= 25 and _has_harmonic_white_partner(obs_f, r, scale, cfg)]
     if concentric:
         layers = _secondary_white_layers(concentric, all_layers) if cfg.allow_secondary_discs else list(concentric)
-    elif high_conf_solo:
-        layers = _secondary_white_layers(high_conf_solo, all_layers)
+    elif high_conf_solo or harmonic_solo:
+        layers = _secondary_white_layers(high_conf_solo or harmonic_solo, all_layers)
     elif not cfg.require_concentric_pair:
         layers = qualified
     elif washed_out:
@@ -941,7 +984,7 @@ def remove_white_circles(observed, *, config=None, **overrides):
         observed, (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
-    layers, washed_out = _select_white_layers(sample, cfg)
+    layers, washed_out = _select_white_layers(sample, cfg, observed=observed, scale=scale)
     if not layers:
         return observed.copy()
     built = _build_white_transmission(observed, layers, scale, cfg, washed_out)
@@ -1173,7 +1216,8 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG, *, dark_sc
     if best is None:
         return None
     support, _, _, good = best
-    if support < 10 or support / n_inner < config.min_fit_support_fraction or float(np.std(outer_colors[good])) < max(2.5, 12.0 * s):
+    min_std = max(2.0, (7.0 if support / n_inner >= 0.65 else 10.5) * s)
+    if support < 10 or support / n_inner < config.min_fit_support_fraction or float(np.std(outer_colors[good])) < min_std:
         return None
     ols = _refine_dark_fit_ols(outer_colors, observed_colors, good, max(2.0, 7.0 * s))
     if ols is None:
@@ -1186,7 +1230,8 @@ def _fit_dark_layer(observed, mask, config=DEFAULT_BLACK_SPOT_CONFIG, *, dark_sc
     fraction = g_cnt / n_inner
     if fraction < config.min_boundary_fraction:
         return None
-    if int(np.count_nonzero(good & colored)) < max(config.min_colored_boundary_pairs, g_cnt * config.min_colored_boundary_ratio):
+    min_col_ratio = config.min_colored_boundary_ratio * (max(0.45, s) if s < 0.5 else 1.0)
+    if int(np.count_nonzero(good & colored)) < max(config.min_colored_boundary_pairs, g_cnt * min_col_ratio):
         return None
     offset, T = max(0.0, float(offset)), float(T)
     restored = (observed[mask].astype(float) - offset) / T
@@ -1287,13 +1332,19 @@ def _extend_dark_region(observed, seed, fit, proposals, config=DEFAULT_BLACK_SPO
     min_comp = max(6, round(seed.size * 0.002))
     for proposal in proposals_to_check:
         refined = _compatible_dark_mask(proposal, seed, observed_f, gray, fit, ext_err, ext_margin, min_comp, s)
-        if refined is None:
+        if refined is None or not refined.any():
             continue
         if proposal is seed:
-            best = (refined, fit)
+            seed_refit = _fit_dark_layer(observed_f, refined, config=config, dark_scale=s)
+            best = (refined, seed_refit if (seed_refit and seed_refit['confidence'] >= fit['confidence'] * 0.85) else fit)
             continue
         candidate_fit = _fit_dark_layer(observed_f, refined, config=config, dark_scale=s)
-        if candidate_fit and refined.sum() > best[0].sum() * 1.05 and candidate_fit['confidence'] >= fit['confidence'] * 0.8:
+        if (
+            candidate_fit
+            and refined.sum() > best[0].sum() * 1.05
+            and candidate_fit['confidence'] >= best[1]['confidence'] * 0.88
+            and not (best[1]['confidence'] >= config.min_border_confidence and candidate_fit['confidence'] < config.min_border_confidence)
+        ):
             best = (refined, candidate_fit)
     return best
 
@@ -1401,10 +1452,11 @@ def _drop_kernel_bank():
     return bank
 
 
-def _estimate_drop_residual(img_f):
+def _estimate_drop_residual(img_f, k=None):
     """Estimate neutral additive bright excess above local elliptical opening."""
     h, w = img_f.shape[:2]
-    k = 9 if min(h, w) >= 32 else 7
+    if k is None:
+        k = 9 if min(h, w) >= 32 else 7
     diff = img_f - cv2.morphologyEx(img_f, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     d_med, d_ptp = _median_ptp_axis(diff, axis=2)
     return np.where((d_ptp <= 24.0) | (img_f.max(axis=2) >= 214.0), np.maximum(d_med, 0.0), 0.0)
@@ -1696,32 +1748,32 @@ def _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg):
     pad_y, pad_x, x_shift, y_shift = kh, kw, 1 + max(0, -dx), 1
     peel_bounds = (amp_med - cfg.peel_amplitude_tolerance, amp_med + cfg.peel_amplitude_tolerance)
     tight_bounds = (amp_med - cfg.amplitude_tolerance, amp_med + cfg.amplitude_tolerance)
-    res_p = _estimate_drop_residual(cur_f)
+    res_p = _estimate_drop_residual(cur_f, k=(13 if min(h, w) >= 64 else None))
     if float(res_p.max()) < 24.0:
         return 0
     res_b = cv2.copyMakeBorder(res_p, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
     corr = cv2.matchTemplate(res_b, k_zm, cv2.TM_CCORR)
-    cand_y, cand_x = np.where((corr == cv2.dilate(corr, np.ones((5, 5), np.uint8))) & (corr > 6.0))
+    cand_y, cand_x = np.where((corr == cv2.dilate(corr, np.ones((3, 3), np.uint8))) & (corr > 6.0))
     if len(cand_y) == 0:
         return 0
     unlocked = 0
     for idx in np.argsort(-corr[cand_y, cand_x]):
         fy, fx = int(cand_y[idx]) - pad_y, int(cand_x[idx]) - pad_x
         ry0_c, ry1_c, rx0_c, rx1_c = max(0, fy), min(h, fy + kh), max(0, fx), min(w, fx + kw)
-        if ry1_c <= ry0_c or rx1_c <= rx0_c:
+        if ry1_c <= ry0_c or rx0_c >= rx1_c:
             continue
         roi_pk = float(res_p[ry0_c:ry1_c, rx0_c:rx1_c].max())
         if roi_pk < 24.0:
             continue
         x0_base, y0_base = fx + x_shift, fy + y_shift
         best_f = None
-        if roi_pk >= 75.0:
-            for oy in (0, -1, 1):
-                for ox in (0, -1, 1):
+        if roi_pk >= 70.0:
+            for oy in (0, -1, 1, -2, 2):
+                for ox in (0, -1, 1, -2, 2):
                     fit = _fit_incremental_drop(
                         cur_f, mask, cur_blur, x0_base + ox, y0_base + oy, line_off,
-                        tight_bounds, amp_med, 0.38, 0.38,
-                        min_pairs=8, min_underflow=-5.0, allow_fixed_fallback=(roi_pk >= 115.0),
+                        tight_bounds, amp_med, 0.48, 0.62,
+                        min_pairs=8, min_underflow=-2.0, allow_fixed_fallback=(roi_pk >= 105.0),
                         res_p=res_p, min_res_ratio=0.55,
                     )
                     if fit and (best_f is None or fit['energy'] > best_f['energy']):
@@ -1781,7 +1833,7 @@ def remove_white_drops(observed, *, config=None, **overrides):
     mask = np.zeros((h, w), np.float32)
     cur_blur = np.zeros((h, w), np.float32)
     cur_f = img_f.copy()
-    for _round in range(3):
+    for _round in range(5):
         _peel_standard_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg)
         if _peel_unlock_drops(cur_f, mask, cur_blur, entry, dx, amp_med, cfg) == 0:
             break
@@ -1824,39 +1876,70 @@ def enhance_dark_sign(
     """Conditionally enhance severely underexposed BGR uint8 signs without washing out colors.
 
     Leaves crops with mean LAB lightness >= `dark_threshold` untouched.
-    Applies a black-anchored bounded contrast stretch (`max_gain`) followed by
-    gentle midtone gamma (< 1 lifts shadows) and optional mild CLAHE
-    (`clip_limit=0` skips CLAHE), using luminance-ratio RGB scaling so dark
-    red/blue chromaticity stays vivid. The input is never modified.
+    Uses full-precision float32 Rec.601 luma for a strictly monotonic stretch
+    and midtone gamma (< 1 lifts shadows) with scalar RGB gain so dark signs
+    stay vivid without 8-bit LAB quantization black holes.
     """
-    if gamma <= 0:
-        raise ValueError("gamma must be > 0.")
-    if clip_limit < 0:
-        raise ValueError("clip_limit must be >= 0.")
-    if max_gain <= 0:
-        raise ValueError("max_gain must be > 0.")
-    if dark_threshold < 0:
-        raise ValueError("dark_threshold must be >= 0.")
-
+    if gamma <= 0 or clip_limit < 0 or max_gain <= 0 or dark_threshold < 0:
+        raise ValueError("Require gamma > 0, clip_limit >= 0, max_gain > 0, dark_threshold >= 0.")
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    lightness = lab[:, :, 0]
-    if float(lightness.mean()) >= dark_threshold:
+    if float(lab[:, :, 0].mean()) >= dark_threshold:
         return img_bgr.copy()
 
-    lf = lightness.astype(np.float32)
-    lo = float(np.percentile(lf, 2))
-    hi = float(np.percentile(lf, 98))
-    target_low = min(lo, 8.0)
-    gain = min((180.0 - target_low) / max(hi - lo, 12.0), max_gain)
-    stretched = np.clip(target_low + (lf - lo) * gain, 0.0, 255.0)
+    bgr_f = img_bgr.astype(np.float32)
+    y = 0.114 * bgr_f[:, :, 0] + 0.587 * bgr_f[:, :, 1] + 0.299 * bgr_f[:, :, 2]
+    lo, hi = float(np.percentile(y, 1)), float(np.percentile(y, 98))
+    target_lo = min(lo, 6.0)
+    eff_max_gain = max_gain if hi >= 35.0 else max(max_gain, 9.5)
+    gain_lin = min((175.0 - target_lo) / max(hi - lo, 8.0), eff_max_gain)
+    y_st = np.where(y <= lo, y * (target_lo / lo), target_lo + (y - lo) * gain_lin) if lo > 0.5 else y * gain_lin
+    y_st = np.clip(y_st, 0.0, 255.0)
     if gamma != 1.0:
-        span = max(255.0 - target_low, 1.0)
-        norm = np.clip((stretched - target_low) / span, 0.0, 1.0)
-        stretched = target_low + span * (norm ** gamma)
-    lightness = np.clip(np.rint(stretched), 0, 255).astype(np.uint8)
+        span = max(255.0 - target_lo, 1.0)
+        norm = np.clip((y_st - target_lo) / span, 0.0, 1.0)
+        y_st = np.where(y_st <= target_lo, y_st, target_lo + span * (norm ** gamma))
+    pix_gain = np.clip((y_st + 1.5) / (y + 1.5), 1.0, eff_max_gain)
+    out = np.clip(np.rint(bgr_f * pix_gain[:, :, None]), 0, 255).astype(np.uint8)
     if clip_limit > 0:
-        lightness = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size).apply(lightness)
-    return _apply_lab_lightness_preserving_color(img_bgr, lab, lightness, max_gain=max_gain)
+        lab2 = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        new_l = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size).apply(lab2[:, :, 0])
+        out = _apply_lab_lightness_preserving_color(out, lab2, new_l, max_gain=3.0)
+    return out
+
+
+def enhance_bright_sign(
+    img_bgr,
+    *,
+    bright_threshold=185.0,
+    floor_threshold=55.0,
+    target_black=28.0,
+    max_gain=3.5,
+    gamma=1.15,
+):
+    """Conditionally restore contrast and saturation on overexposed / washed-out signs.
+
+    Leaves crops untouched unless mean LAB lightness > `bright_threshold` AND the
+    2nd-percentile min-RGB dark floor exceeds `floor_threshold`. Applies a
+    highlight-anchored inverse-veil stretch (`255 - (255 - img) * gain`) plus
+    mild LAB-L gamma (> 1 deepens midtones while keeping 255 highlights white).
+    """
+    if max_gain <= 0 or gamma <= 0 or not (0.0 <= target_black < 255.0):
+        raise ValueError("Require max_gain > 0, gamma > 0, and 0 <= target_black < 255.")
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    if float(lab[:, :, 0].mean()) <= bright_threshold:
+        return img_bgr.copy()
+    lo_floor = float(np.percentile(img_bgr.min(axis=2), 2))
+    if lo_floor <= floor_threshold:
+        return img_bgr.copy()
+    gain = min((255.0 - target_black) / max(255.0 - lo_floor, 15.0), max_gain)
+    if gain <= 1.05:
+        return img_bgr.copy()
+    out = np.clip(np.rint(255.0 - (255.0 - img_bgr.astype(np.float32)) * gain), 0, 255).astype(np.uint8)
+    if gamma != 1.0:
+        lab2 = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        lab2[:, :, 0] = np.clip(np.rint(255.0 * ((lab2[:, :, 0].astype(np.float32) / 255.0) ** gamma)), 0, 255).astype(np.uint8)
+        out = cv2.cvtColor(lab2, cv2.COLOR_LAB2BGR)
+    return out
 
 
 def _apply_local_gain(light, size):

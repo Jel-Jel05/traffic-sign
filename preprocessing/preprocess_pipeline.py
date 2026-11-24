@@ -22,6 +22,7 @@ from traffic_sign.preprocessing.preprocess import (
     WhiteCircleConfig,
     WhiteDropConfig,
     _apply_lab_lightness_preserving_color,
+    enhance_bright_sign,
     enhance_dark_sign,
     remove_black_spots,
     remove_white_circles,
@@ -162,10 +163,11 @@ def apply_bilateral(img_bgr):
 #   1) validate_image + to_bgr_uint8
 #   2) remove_image_overlays (white circles + black spots + bulk white drops;
 #      optionally pass `white_config` / `black_config` / `drop_config`)
-#   3) optionally enhance_dark_sign (color-preserving LAB-L stretch + gamma)
-#   4) resize_image (square 128x128 by default)
-#   5) apply_clahe (color-preserving local lightness contrast recovery)
-#   6) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
+#   3) optionally enhance_dark_sign (float-luma dark lift, hue/sat preserved)
+#   4) optionally enhance_bright_sign (highlight-anchored recovery for bright washout)
+#   5) resize_image (square 128x128 by default)
+#   6) apply_clahe (color-preserving local lightness contrast recovery)
+#   7) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
     img_bgr,
@@ -181,6 +183,11 @@ def preprocess_pipeline(
     dark_clip_limit=0.0,
     dark_max_gain=4.5,
     dark_threshold=50.0,
+    enhance_bright=False,
+    bright_threshold=185.0,
+    bright_floor_threshold=55.0,
+    bright_max_gain=3.5,
+    bright_gamma=1.15,
 ):
     """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
@@ -199,6 +206,14 @@ def preprocess_pipeline(
             clip_limit=dark_clip_limit,
             max_gain=dark_max_gain,
             dark_threshold=dark_threshold,
+        )
+    if enhance_bright:
+        out = enhance_bright_sign(
+            out,
+            bright_threshold=bright_threshold,
+            floor_threshold=bright_floor_threshold,
+            max_gain=bright_max_gain,
+            gamma=bright_gamma,
         )
     out = resize_image(out, size=size)
     out = apply_clahe(out)
@@ -219,6 +234,7 @@ __all__ = [
     "remove_black_overlays",
     "remove_white_drop_overlays",
     "remove_image_overlays",
+    "enhance_bright_sign",
     "enhance_dark_sign",
     "resize_image",
     "apply_clahe",
