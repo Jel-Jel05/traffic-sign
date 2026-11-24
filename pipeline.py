@@ -9,7 +9,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
 from sklearn.svm import SVC, LinearSVC
 from feature_extraction.config import DEFAULT_CONFIG
 from feature_extraction.feature_set import FeatureSet

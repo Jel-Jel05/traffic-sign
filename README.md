@@ -97,21 +97,12 @@ Requires **Python 3.13** (the autograder's version) and CPU only.
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate            # Windows PowerShell
+source .venv/bin/activate          # Linux / macOS
+# .venv\Scripts\activate          # Windows PowerShell
 pip install -r requirements.txt
 ```
 
-**Imports.** The team's modules import each other as `traffic_sign.<module>`, so the
-repository must be importable under that name. If your folder is called `traffic-sign`
-(with a hyphen), create a junction once and set the path in each new terminal (Windows):
-
-```powershell
-New-Item -ItemType Junction -Path D:\Programming\traffic_sign -Target D:\Programming\traffic-sign
-$env:PYTHONPATH = "D:\Programming"
-```
-
-The autograder clones the repo into a folder with an unknown name, so how `predict.py`
-finds the package is still to be decided (see "Open issues").
+**Imports.** All modules use repository-root-relative imports (e.g. `from feature_extraction.config import ...`, `from segmentation.segment import ...`), so the project works regardless of the parent folder name (`traffic-sign` or otherwise). Run scripts and notebooks from the repository root (or ensure the repo root is on `PYTHONPATH`).
 
 ## 6. Data
 
@@ -223,15 +214,11 @@ is a small detail). Classifier tuning is saturated; further gains must come from
 
 | Issue | Owner | Risk |
 |---|---|---|
-| `Optional` is used but not imported in `feature_extraction/config.py` (fails on Python 3.13) | Abd Al-Rahman Khaled | Zero score |
-| How `predict.py` finds the `traffic_sign` package when the clone folder has another name | All | Zero score |
 | `extract_features_batch` ignores the mask | Abd Al-Rahman Khaled | Silent wrong features |
 | `feat/preprocess` (overlay cleanup) not merged; import style differs from `main` | Abd Al-Rahman Essam | Merge friction |
 | Team notebooks should read `folds.json` instead of building their own folds | Yousef Wael | Numbers not comparable |
 
 ## 14. Troubleshooting
 
-- `ModuleNotFoundError: No module named 'traffic_sign'`: see Setup (junction and `PYTHONPATH`).
-- `NameError: name 'Optional' is not defined`: the open issue above (Python 3.13).
 - Results look unchanged after editing preprocessing or features: run with `--refresh`.
 - `... not in folds.json`: the data set changed; re-run `make_folds.py` and tell the team.
