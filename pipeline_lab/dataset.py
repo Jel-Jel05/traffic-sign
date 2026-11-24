@@ -20,7 +20,7 @@ from urllib.parse import quote
 import cv2
 
 LAB_DIR = Path(__file__).resolve().parent
-REPO_PARENT = LAB_DIR.parent.parent
+REPO_PARENT = LAB_DIR.parent
 if str(REPO_PARENT) not in sys.path:
     sys.path.insert(0, str(REPO_PARENT))
 

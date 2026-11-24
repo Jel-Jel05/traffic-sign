@@ -35,9 +35,8 @@ import numpy as np
 
 LAB_DIR = Path(__file__).resolve().parent
 TRAFFIC_ROOT = LAB_DIR.parent
-REPO_PARENT = TRAFFIC_ROOT.parent
-if str(REPO_PARENT) not in sys.path:
-    sys.path.insert(0, str(REPO_PARENT))
+if str(TRAFFIC_ROOT) not in sys.path:
+    sys.path.insert(0, str(TRAFFIC_ROOT))
 
 from common import IMG_SIZE  # noqa: E402
 from preprocessing.preprocess import preprocess  # noqa: E402
