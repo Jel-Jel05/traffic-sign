@@ -157,7 +157,7 @@ def _clahe():
     # Reuse the histogram processor instead of constructing it for every image. that is a new linrary I found
     # here I used tilegride to adjust the contast locally instead of the whole image as in the evidence analysis  we found 
     # blob of light or dark spots which might make the preprocess worse if not tiled 
-    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    return cv2.createCLAHE(clipLimit=1.5, tileGridSize=(4, 4))
 
 
 @lru_cache(maxsize=2)
@@ -1822,6 +1822,32 @@ def remove_overlays(observed, *, white_config=None, black_config=None, drop_conf
     return remove_black_spots(without_drops, config=black_config)
 
 
+def _luma_rec601(bgr_f):
+    """Compute Rec.601 float32 luminance from a float32 BGR array."""
+    return 0.114 * bgr_f[:, :, 0] + 0.587 * bgr_f[:, :, 1] + 0.299 * bgr_f[:, :, 2]
+
+
+def _chroma_safe_luma_scale(bgr_f, y_old, y_new, max_gain=6.0):
+    """Scale float32 BGR toward `y_new` while damping dark-quantization chroma/magenta noise."""
+    gain = np.clip((y_new + 1.0) / (y_old + 1.0), 0.15, max_gain)
+    brighten = gain > 1.0
+    delta = bgr_f - y_old[:, :, None]
+    chroma_mag = np.max(np.abs(delta), axis=2)
+    luma_snr = np.clip((y_old - 6.0) / 20.0, 0.0, 1.0)
+    sat_snr = np.clip((chroma_mag - 1.8) / 4.5, 0.0, 1.0)
+    w_c = np.maximum(luma_snr, 0.85 * sat_snr)
+    mag_excess = np.maximum(0.0, np.minimum(bgr_f[:, :, 0], bgr_f[:, :, 2]) - bgr_f[:, :, 1])
+    dark_zone = np.clip((28.0 - y_old) / 16.0, 0.0, 1.0)
+    w_c = w_c / (1.0 + 3.0 * dark_zone * (mag_excess / np.maximum(chroma_mag, 1.0)))
+    g_chroma = np.where(brighten, 1.0 + (gain - 1.0) * w_c, gain)
+    g_chroma = np.minimum(g_chroma, np.where(y_old < 16.0, 1.0 + 3.6 * w_c, max_gain))
+    mag_mask = brighten & (y_old < 24.0) & (mag_excess > 0.5)
+    if np.any(mag_mask):
+        neutral_shift = np.clip(dark_zone * (gain - 1.0) / 4.0, 0.0, 0.65)
+        g_chroma = np.where(mag_mask, g_chroma * (1.0 - neutral_shift), g_chroma)
+    return np.clip(y_new[:, :, None] + delta * g_chroma[:, :, None], 0.0, 255.0)
+
+
 def _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=4.5):
     """Apply updated LAB lightness `new_l` while preserving hue/saturation on brightening."""
     lab_new = lab.copy()
@@ -1830,11 +1856,92 @@ def _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=4.5):
     brighten = new_l > lab[:, :, 0]
     if not np.any(brighten):
         return out_lab
-    gray_old = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gray_new = cv2.cvtColor(out_lab, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gain = np.clip((gray_new + 2.0) / (gray_old + 2.0), 1.0, max_gain)
-    out_mul = np.clip(np.rint(img_bgr.astype(np.float32) * gain[:, :, None]), 0, 255).astype(np.uint8)
+    bgr_f = img_bgr.astype(np.float32)
+    y_old = _luma_rec601(bgr_f)
+    y_new = _luma_rec601(out_lab.astype(np.float32))
+    out_mul = np.clip(np.rint(_chroma_safe_luma_scale(bgr_f, y_old, y_new, max_gain=max_gain)), 0, 255).astype(np.uint8)
     return np.where(brighten[:, :, None], out_mul, out_lab)
+
+
+def _pull_down_white_veil(bgr_f, y, veil_floor_start, veil_target_black, max_veil_gain):
+    """Smoothly pull down elevated white haze/veil floors anchored at 255 highlights."""
+    m_y = float(y.mean())
+    min_ch = bgr_f.min(axis=2)
+    p2_min, p5_min = float(np.percentile(min_ch, 2)), float(np.percentile(min_ch, 5))
+    eff_floor = p2_min + float(np.clip((m_y - 180.0) / 45.0, 0.0, 1.0)) * (p5_min - p2_min)
+    if eff_floor > veil_floor_start and m_y > 90.0:
+        strength = float(np.clip((eff_floor - veil_floor_start) / 34.0, 0.0, 1.0)) * float(np.clip((m_y - 90.0) / 35.0, 0.0, 1.0))
+        raw_gain = min((255.0 - veil_target_black) / max(255.0 - eff_floor, 16.0), max_veil_gain)
+        eff_gain = 1.0 + strength * (raw_gain - 1.0)
+        if eff_gain > 1.03:
+            bgr_f = np.clip(255.0 - (255.0 - bgr_f) * eff_gain, 0.0, 255.0)
+            y = _luma_rec601(bgr_f)
+    return bgr_f, y
+
+
+def _lift_dark_exposure(bgr_f, y, m_y, dark_threshold, max_dark_gain, max_extreme_dark_gain):
+    """Lift underexposed float32 BGR smoothly with chroma-safe quantization control."""
+    lo, hi = float(np.percentile(y, 1)), float(np.percentile(y, 98))
+    darkness = float(np.clip((dark_threshold - m_y) / 34.0, 0.0, 1.0))
+    eff_max_g = max_dark_gain + (max_extreme_dark_gain - max_dark_gain) * float(np.clip((35.0 - hi) / 20.0, 0.0, 1.0))
+    target_lo = min(lo, 6.0)
+    target_hi = 172.0 if hi < 60.0 else min(220.0, max(180.0, hi * 1.10))
+    gain_lin = 1.0 + darkness * (min((target_hi - target_lo) / max(hi - lo, 8.0), eff_max_g) - 1.0)
+    y_st = np.where(y <= lo, y * (target_lo / lo), target_lo + (y - lo) * gain_lin) if (lo > 0.5 and darkness > 0.25) else y * gain_lin
+    y_st = np.clip(y_st, 0.0, 255.0)
+    m_st = float(y_st.mean())
+    target_m = 78.0 + 14.0 * float(np.clip(m_y / 40.0, 0.0, 1.0))
+    if 1.0 < m_st < target_m:
+        g_est = float(np.log(target_m / 255.0) / np.log(m_st / 255.0))
+        gamma = float(np.clip(1.0 - darkness * (1.0 - g_est), 0.68, 1.0))
+        span = max(255.0 - target_lo, 1.0)
+        norm = np.clip((y_st - target_lo) / span, 0.0, 1.0)
+        y_st = np.where(y_st <= target_lo, y_st, target_lo + span * (norm ** gamma))
+    return _chroma_safe_luma_scale(bgr_f, y, y_st, max_gain=eff_max_g)
+
+
+def _darken_bright_exposure(bgr_f, y, m_y, bright_threshold, max_bright_gamma):
+    """Deepen overexposed bright crops in lifted-toe float32 space preserving hue."""
+    target_m = min(m_y, max(124.0, (bright_threshold - 10.0) + 0.12 * (m_y - bright_threshold)))
+    toe = 6.0
+    g_est = float(np.log((target_m + toe) / (255.0 + toe)) / np.log(min(m_y + toe, 254.0 + toe) / (255.0 + toe)))
+    gamma = float(np.clip(g_est, 1.0, max_bright_gamma))
+    if gamma <= 1.03:
+        return bgr_f
+    bgr_rgb_g = np.clip(((bgr_f + toe) / (255.0 + toe)) ** gamma * (255.0 + toe) - toe, 0.0, 255.0)
+    y_g = np.clip(((y + toe) / (255.0 + toe)) ** gamma * (255.0 + toe) - toe, 0.0, 255.0)
+    bgr_y_g = np.clip(bgr_f * ((y_g + 1.0) / (y + 1.0))[:, :, None], 0.0, 255.0)
+    return 0.75 * bgr_rgb_g + 0.25 * bgr_y_g
+
+
+def standardize_lighting(
+    img_bgr,
+    *,
+    dark_threshold=66.0,
+    bright_threshold=140.0,
+    veil_floor_start=40.0,
+    veil_target_black=20.0,
+    max_veil_gain=4.0,
+    max_dark_gain=5.0,
+    max_extreme_dark_gain=8.0,
+    max_bright_gamma=2.5,
+):
+    """Standardize extreme dark, white-veiled, and overexposed BGR uint8 signs."""
+    if not (0.0 <= dark_threshold < bright_threshold <= 255.0):
+        raise ValueError("Require 0 <= dark_threshold < bright_threshold <= 255.")
+    if not (0.0 <= veil_target_black < 255.0):
+        raise ValueError("veil_target_black must be in [0, 255).")
+    if max_veil_gain <= 0 or max_dark_gain <= 0 or max_extreme_dark_gain < max_dark_gain or max_bright_gamma < 1.0:
+        raise ValueError("Invalid gain or gamma bounds for standardize_lighting.")
+    bgr_f = img_bgr.astype(np.float32)
+    y = _luma_rec601(bgr_f)
+    bgr_f, y = _pull_down_white_veil(bgr_f, y, veil_floor_start, veil_target_black, max_veil_gain)
+    m_y = float(y.mean())
+    if m_y < dark_threshold:
+        bgr_f = _lift_dark_exposure(bgr_f, y, m_y, dark_threshold, max_dark_gain, max_extreme_dark_gain)
+    elif m_y > bright_threshold:
+        bgr_f = _darken_bright_exposure(bgr_f, y, m_y, bright_threshold, max_bright_gamma)
+    return np.clip(np.rint(bgr_f), 0, 255).astype(np.uint8)
 
 
 def enhance_dark_sign(
@@ -1850,8 +1957,8 @@ def enhance_dark_sign(
 
     Leaves crops with mean LAB lightness >= `dark_threshold` untouched.
     Uses full-precision float32 Rec.601 luma for a strictly monotonic stretch
-    and midtone gamma (< 1 lifts shadows) with scalar RGB gain so dark signs
-    stay vivid without 8-bit LAB quantization black holes.
+    and midtone gamma (< 1 lifts shadows) with chroma-safe RGB scaling so dark signs
+    stay vivid without 8-bit LAB quantization black holes or magenta speckles.
     """
     if gamma <= 0 or clip_limit < 0 or max_gain <= 0 or dark_threshold < 0:
         raise ValueError("Require gamma > 0, clip_limit >= 0, max_gain > 0, dark_threshold >= 0.")
@@ -1860,7 +1967,7 @@ def enhance_dark_sign(
         return img_bgr.copy()
 
     bgr_f = img_bgr.astype(np.float32)
-    y = 0.114 * bgr_f[:, :, 0] + 0.587 * bgr_f[:, :, 1] + 0.299 * bgr_f[:, :, 2]
+    y = _luma_rec601(bgr_f)
     lo, hi = float(np.percentile(y, 1)), float(np.percentile(y, 98))
     target_lo = min(lo, 6.0)
     eff_max_gain = max_gain if hi >= 35.0 else max(max_gain, 9.5)
@@ -1871,12 +1978,11 @@ def enhance_dark_sign(
         span = max(255.0 - target_lo, 1.0)
         norm = np.clip((y_st - target_lo) / span, 0.0, 1.0)
         y_st = np.where(y_st <= target_lo, y_st, target_lo + span * (norm ** gamma))
-    pix_gain = np.clip((y_st + 1.5) / (y + 1.5), 1.0, eff_max_gain)
-    out = np.clip(np.rint(bgr_f * pix_gain[:, :, None]), 0, 255).astype(np.uint8)
+    out = np.clip(np.rint(_chroma_safe_luma_scale(bgr_f, y, y_st, max_gain=eff_max_gain)), 0, 255).astype(np.uint8)
     if clip_limit > 0:
         lab2 = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
         new_l = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size).apply(lab2[:, :, 0])
-        out = _apply_lab_lightness_preserving_color(out, lab2, new_l, max_gain=3.0)
+        out = _apply_lab_lightness_preserving_color(out, lab2, new_l, max_gain=2.2)
     return out
 
 
@@ -1929,7 +2035,7 @@ def _apply_post_resize_method(out, size, method):
     """Apply post-resize enhancement or filtering option for `preprocess`."""
     if method == "clahe":
         lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
-        return _apply_lab_lightness_preserving_color(out, lab, _clahe().apply(lab[:, :, 0]), max_gain=3.0)
+        return _apply_lab_lightness_preserving_color(out, lab, _clahe().apply(lab[:, :, 0]), max_gain=2.2)
     if method == "white_balance":
         means = out.mean(axis=(0, 1))
         gains = np.clip(means.mean() / np.maximum(means, 1.0), 0.8, 1.2)
