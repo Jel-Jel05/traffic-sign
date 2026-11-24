@@ -15,7 +15,6 @@ CLASS_NAMES = {
     3: "Priority at Intersection",
     4: "Go Straight",
 }
-FALLBACK_CLASS = 0
 SEED = 42
 
 def list_pngs(folder):

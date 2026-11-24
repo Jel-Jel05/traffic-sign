@@ -1,6 +1,6 @@
 """Autograder entry point:  python predict.py --input-dir DIR --output-csv predictions.csv
 Rules: only .png files, header file_name,class, one row per png, never crash.
-""""""
+"""
 
 import argparse
 import csv
@@ -26,24 +26,6 @@ def list_pngs(folder):
     return sorted(f for f in os.listdir(folder)
                   if f.endswith(".png") and os.path.isfile(os.path.join(folder, f)))
 
-
-def ensure_package():
-    """The team's modules import each other as `traffic_sign.<module>`. If the repo is not
-    importable under that name (the autograder clones into an unknown folder), register
-    this folder under that name. Does nothing when `traffic_sign` already imports."""
-    try:
-        import traffic_sign
-        return
-    except ImportError:
-        pass
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "traffic_sign", os.path.join(ROOT, "__init__.py"), submodule_search_locations=[ROOT])
-    pkg = importlib.util.module_from_spec(spec)
-    sys.modules["traffic_sign"] = pkg
-    spec.loader.exec_module(pkg)
-
-
 def load_model():
     import joblib
     import sklearn
@@ -59,7 +41,6 @@ def load_model():
 
 def fill_predictions(folder, names, preds):
     """Predict every readable image; unreadable ones keep the fallback class."""
-    ensure_package()
     import cv2
     import numpy as np
     import pipeline as P
