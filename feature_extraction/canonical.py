@@ -18,6 +18,7 @@ class CanonicalResult:
     sign_mask: np.ndarray
     inner: np.ndarray
     inner_mask: np.ndarray
+    inner_binary: np.ndarray
     left_digit: np.ndarray
     affine: np.ndarray | None
 
@@ -321,13 +322,15 @@ def normalize_sign(raw_bgr: np.ndarray, seg_result, cfg: CanonicalConfig | None 
             inner_mask = cv2.resize(inner_mask_warped[y0:y1 + 1, x0:x1 + 1], (cfg.inner_size, cfg.inner_size), interpolation=cv2.INTER_NEAREST)
             inner_mask = (inner_mask > 0).astype(np.uint8)
 
-    left_digit = isolate_left_digit(inner_patch, inner_mask, cfg)
+    inner_binary = _binarize_inner(inner_patch, inner_mask, cfg)
+    left_digit = _split_left_digit(inner_binary, cfg)
 
     return CanonicalResult(
         sign=sign,
         sign_mask=sign_mask,
         inner=inner_patch,
         inner_mask=inner_mask,
+        inner_binary=inner_binary,
         left_digit=left_digit,
         affine=affine,
     )
@@ -356,6 +359,7 @@ def normalize_sign_safe(
             sign_mask=np.zeros((cfg.sign_size, cfg.sign_size), dtype=np.uint8),
             inner=np.zeros(inner_shape, dtype=np.uint8),
             inner_mask=np.zeros(inner_shape, dtype=np.uint8),
+            inner_binary=np.zeros((cfg.inner_size, cfg.inner_size), dtype=np.uint8),
             left_digit=np.zeros(digit_shape, dtype=np.uint8),
             affine=None,
         )

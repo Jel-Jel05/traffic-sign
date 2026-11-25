@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass, field
-from typing import Optional
+from typing import Any, Optional
 from common import IMG_SIZE
 
 CROP_SIZE: tuple[int, int] = (IMG_SIZE, IMG_SIZE)   # (H, W) produced by segmentation
@@ -30,6 +30,53 @@ class HoGConfig:
     orientations: int = 9
     pixels_per_cell: tuple[int, int] = (8, 8)
     cells_per_block: tuple[int, int] = (2, 2)
+
+
+@dataclass(frozen=True)
+class DigitConfig:
+    """Parameters for left-digit and inner-pictogram structural features."""
+
+    zoning_grids: tuple[int, ...] = (4, 6)
+    profile_bins: int = 16
+    crossing_lines: int = 6
+    inner_zoning_grid: int = 4
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "DigitConfig":
+        d = d.copy()
+        if "zoning_grids" in d:
+            d["zoning_grids"] = tuple(d["zoning_grids"])
+        return cls(**d)
+
+
+@dataclass(frozen=True)
+class FeatureStep:
+    """One extractor invocation in a composable feature pipeline."""
+
+    extractor: str
+    source: str = "raw"
+    config: Any = None
+    alias: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FeatureStep":
+        d = d.copy()
+        cfg = d.get("config")
+        if isinstance(cfg, dict):
+            extractor = d.get("extractor")
+            if extractor == "hist":
+                d["config"] = HistConfig(**cfg)
+            elif extractor == "hog":
+                d["config"] = HoGConfig(**cfg)
+            elif extractor == "digit":
+                d["config"] = DigitConfig.from_dict(cfg)
+        return cls(**d)
 
 
 @dataclass(frozen=True)
@@ -71,6 +118,8 @@ class FeatureConfig:
     hog: HoGConfig = field(default_factory=HoGConfig)
     canonical: CanonicalConfig = field(default_factory=CanonicalConfig)
     mask: Optional[MaskConfig] = None
+    digit: DigitConfig = field(default_factory=DigitConfig)
+    steps: tuple[FeatureStep, ...] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -87,6 +136,13 @@ class FeatureConfig:
             d["canonical"] = CanonicalConfig(**d["canonical"])
         if "mask" in d and isinstance(d["mask"], dict):
             d["mask"] = MaskConfig(**d["mask"])
+        if "digit" in d and isinstance(d["digit"], dict):
+            d["digit"] = DigitConfig.from_dict(d["digit"])
+        if d.get("steps") is not None:
+            d["steps"] = tuple(
+                FeatureStep.from_dict(s) if isinstance(s, dict) else s
+                for s in d["steps"]
+            )
         return cls(**d)
 
 
