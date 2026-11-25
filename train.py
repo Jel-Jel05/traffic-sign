@@ -19,6 +19,7 @@ from experiment_log import log_experiment
 import pipeline as P
 from common import CLASS_NAMES, load_image, load_labeled_dataset
 from evaluate import report
+import hashlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -26,7 +27,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def get_features(names, paths, feature, refresh):
     """Feature extraction is the slow part, so cache it in .cache/<feature>.npz.
     The cache is used only if the file-name list is identical."""
-    cache = os.path.join(HERE, ".cache", f"{feature}.npz")
+    tag = hashlib.md5("|".join(names).encode()).hexdigest()[:8]
+    cache = os.path.join(HERE, ".cache", f"{feature}_{tag}.npz")
     if not refresh and os.path.isfile(cache):
         z = np.load(cache)
         if z["names"].tolist() == list(names):
@@ -58,6 +60,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-log", action="store_true", help="do not write EXPERIMENTS.md")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                 help="override a classifier parameter, e.g. --set C=5 (repeatable)")
+    ap.add_argument("--out", default=None,
+                help="where --final saves the model (default: models/model.joblib)")
     args = ap.parse_args()
 
     overrides = {}
@@ -99,9 +103,8 @@ if __name__ == "__main__":
                          scores, y, oof, args.note)
     else:
         model = make_model().fit(X, y)
-        out_dir = os.path.join(HERE, "models")
-        os.makedirs(out_dir, exist_ok=True)
-        out = os.path.join(out_dir, "model.joblib")
+        out = args.out or os.path.join(HERE, "models", "model.joblib")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         joblib.dump({"model": model, "feature": args.feature,
                      "sklearn": sklearn.__version__, "classes": sorted(CLASS_NAMES)},
                     out, compress=3)
