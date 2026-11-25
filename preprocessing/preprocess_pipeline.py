@@ -13,8 +13,12 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from traffic_sign.common import IMG_SIZE
-from traffic_sign.preprocessing.preprocess import (
+try:
+    from traffic_sign.common import IMG_SIZE
+except ImportError:
+    from common import IMG_SIZE
+
+from .preprocess import (
     BlackSpotConfig,
     DEFAULT_BLACK_SPOT_CONFIG,
     DEFAULT_WHITE_CIRCLE_CONFIG,
