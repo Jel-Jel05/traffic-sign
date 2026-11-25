@@ -1,6 +1,6 @@
 """Autograder entry point:  python predict.py --input-dir DIR --output-csv predictions.csv
 Rules: only .png files, header file_name,class, one row per png, never crash.
-""""""
+"""
 
 import argparse
 import csv
@@ -44,27 +44,27 @@ def ensure_package():
     spec.loader.exec_module(pkg)
 
 
-def load_model():
+def load_model(model_path=None):
     import joblib
     import sklearn
-    for path in MODEL_PATHS:
+    for path in ([model_path] if model_path else MODEL_PATHS):
         if os.path.isfile(path):
             bundle = joblib.load(path)
             if bundle.get("sklearn") != sklearn.__version__:
                 warn(f"model trained with scikit-learn {bundle.get('sklearn')}, "
                      f"running {sklearn.__version__}")
             return bundle
-    raise FileNotFoundError("model.joblib not found in models/ or the repo root")
+    raise FileNotFoundError(f"model not found: {model_path or 'models/ or the repo root'}")
 
 
-def fill_predictions(folder, names, preds):
+def fill_predictions(folder, names, preds, model_path=None):
     """Predict every readable image; unreadable ones keep the fallback class."""
     ensure_package()
     import cv2
     import numpy as np
     import pipeline as P
 
-    bundle = load_model()
+    bundle = load_model(model_path)
     model, feature = bundle["model"], bundle["feature"]
 
     ok_names, vectors = [], []
@@ -108,6 +108,8 @@ def main():
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--input-dir", required=True)
     ap.add_argument("--output-csv", required=True)
+    ap.add_argument("--model", default=None,
+                    help="model .joblib to use (default: models/model.joblib); for local tests only")
     args = ap.parse_args()
 
     try:
@@ -118,7 +120,7 @@ def main():
 
     preds = {n: FALLBACK_CLASS for n in names}
     try:
-        fill_predictions(args.input_dir, names, preds)
+        fill_predictions(args.input_dir, names, preds, args.model)
     except Exception as e:
         warn(f"model pipeline unavailable ({type(e).__name__}: {e}); "
              f"every image gets fallback class {FALLBACK_CLASS}")
