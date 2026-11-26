@@ -26,7 +26,6 @@ def list_pngs(folder):
     return sorted(f for f in os.listdir(folder)
                   if f.endswith(".png") and os.path.isfile(os.path.join(folder, f)))
 
-
 def ensure_package():
     """The team's modules import each other as `traffic_sign.<module>`. If the repo is not
     importable under that name (the autograder clones into an unknown folder), register
