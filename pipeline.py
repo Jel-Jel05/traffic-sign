@@ -59,7 +59,8 @@ FEATURES = {
     "canonical_only": canonical_only,
     "hog_hist_canonical": hog_hist_canonical,
 }
-DEFAULT_FEATURE = "hog_hist"
+SLOW_FEATURES = {"hog_hist_clean"}
+DEFAULT_FEATURE = "hog_hist_clean"
 
 
 def extract(bgr, feature=DEFAULT_FEATURE):

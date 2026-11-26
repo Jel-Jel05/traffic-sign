@@ -11,4 +11,5 @@ segmentation/notebooks/output/
 docs/
 .cache/
 /preprocessing/local_lab/
+data_holdout/
 # model.joblib is intentionally NOT ignored: the autograder needs it committed

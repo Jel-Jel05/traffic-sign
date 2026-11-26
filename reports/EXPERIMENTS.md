@@ -21,3 +21,11 @@
 | 17 | 2026-11-22 | aaccc0f | hog_hist | linsvc | - | class_weight=balanced, max_iter=10000 | 0.9619 ± 0.0139 | 0.9622 | 0.62 / 0.95 / 0.98 / 0.99 / 0.98 | 0.48 | C sweep |
 | 18 | 2026-11-22 | aaccc0f | hog_hist | svm | - | C=100, class_weight=balanced | 0.9651 ± 0.0153 | 0.9656 | 0.61 / 0.96 / 0.98 / 1.00 / 0.99 | 0.44 | C sweep |
 | 19 | 2026-11-24 | 7cfe0b0 | hog_hist | lr | - | class_weight=balanced, max_iter=2000 | 0.9721 ± 0.0106 | 0.9723 | 0.78 / 0.96 / 0.98 / 0.99 / 0.99 | 0.70 | main after merges, baseline check |
+| 20 | 2026-11-26 | 807c717 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9735 ± 0.0138 | 0.9741 | 0.74 / 0.97 / 0.99 / 0.99 / 0.99 | 0.66 | holdout train: overlay removal (preprocess_pipeline) vs hog_hist baseline |
+| 21 | 2026-11-26 | 807c717 | hog_hist | lr | - | class_weight=balanced, max_iter=2000 | 0.9669 ± 0.0161 | 0.9678 | 0.70 / 0.96 / 0.98 / 0.99 / 0.99 | 0.61 | holdout train: hog_hist baseline |
+| 22 | 2026-11-26 | 807c717 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9735 ± 0.0138 | 0.9741 | 0.74 / 0.97 / 0.99 / 0.99 / 0.99 | 0.66 | fresh: hog_hist_clean lr |
+| 23 | 2026-11-26 | 807c717 | hog_hist_clean | linsvc | - | C=0.01, class_weight=balanced, max_iter=10000 | 0.9623 ± 0.0249 | 0.9641 | 0.57 / 0.95 / 0.98 / 0.99 / 0.98 | 0.44 | fresh: hog_hist_clean linsvc |
+| 24 | 2026-11-26 | 807c717 | hog_hist_clean | svm | - | C=10, class_weight=balanced | 0.9625 ± 0.0230 | 0.9642 | 0.50 / 0.96 / 0.98 / 1.00 / 0.99 | 0.33 | fresh: hog_hist_clean svm |
+| 25 | 2026-11-26 | 807c717 | hog_hist_clean | rf | - | class_weight=balanced_subsample, n_estimators=300 | 0.9607 ± 0.0217 | 0.9623 | 0.56 / 0.95 / 0.98 / 1.00 / 0.99 | 0.39 | fresh: hog_hist_clean rf |
+| 26 | 2026-11-26 | 807c717 | hog_hist_clean | knn | - | weights=distance | 0.9279 ± 0.0350 | 0.9297 | 0.26 / 0.92 / 0.96 / 0.99 / 0.95 | 0.17 | fresh: hog_hist_clean knn |
+| 27 | 2026-11-26 | 807c717 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9736 ± 0.0177 | 0.9734 | 0.74 / 0.97 / 0.99 / 0.99 / 0.99 | 0.64 | holdout fold 3 (class-0 test track 00000_00005) |
