@@ -35,6 +35,19 @@ def _extract_path(path, feature):
         raise IOError(f"unreadable training image: {path}")
     return P.extract(img, feature)
 
+def _aug_extract_path(path, name, copies, feature):
+    """All augmented copies of one image -> list of feature vectors (run in a worker process).
+    Same seeds as the old one-core loop, so the result does not depend on the workers."""
+    img = load_image(path)
+    if img is None:
+        raise IOError(f"unreadable training image: {path}")
+    out = []
+    for j in range(copies):
+        rng = np.random.default_rng([SEED, j, zlib.crc32(name.encode())])
+        out.append(P.extract(A.augment(img, rng), feature))
+    return out
+
+
 def get_features(names, paths, feature, refresh):
     """Feature extraction is the slow part, so cache it in .cache/<feature>_<hash>.npz.
     The hash comes from the file-name list, so each data folder (data/, data_holdout/train)
@@ -44,11 +57,16 @@ def get_features(names, paths, feature, refresh):
     if not refresh and os.path.isfile(cache):
         z = np.load(cache)
         if z["names"].tolist() == list(names):
+            print(f"[1/3] real images: {len(names)} -> features LOADED FROM CACHE "
+                  f"({os.path.basename(cache)}; preprocessed in an earlier run)")
             return z["X"]
-        
+
+    print(f"[1/3] real images: {len(names)} raw -> preprocess + features ({feature}), "
+          f"on all CPU cores ...")
     X = Parallel(n_jobs=-1, verbose=10, batch_size=8)(
-    delayed(_extract_path)(p, feature) for p in paths)
+        delayed(_extract_path)(p, feature) for p in paths)
     X = np.stack(X)
+    print(f"[1/3] real images: done, saved to cache {os.path.basename(cache)}")
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     np.savez(cache, X=X, names=np.array(names))
     return X
@@ -70,23 +88,21 @@ def get_aug_features(names, paths, y, feature, copies, classes, refresh):
     cache = os.path.join(HERE, ".cache", f"{feature}_aug_{tag}.npz")
     if not refresh and os.path.isfile(cache):
         z = np.load(cache)
+        print(f"[2/3] augmented copies: {len(z['y'])} -> features LOADED FROM CACHE "
+              f"({os.path.basename(cache)}; made in an earlier run)")
         return z["X"], z["y"], z["src"]
 
-    X, src = [], []
-    for n, i in enumerate(pick):
-        img = load_image(paths[i])
-        if img is None:
-            raise IOError(f"unreadable training image: {paths[i]}")
-        for j in range(copies):
-            rng = np.random.default_rng([SEED, j, zlib.crc32(names[i].encode())])
-            X.append(P.extract(A.augment(img, rng), feature))
-            src.append(i)
-        if (n + 1) % 100 == 0:
-            print(f"  augmented {n + 1}/{len(pick)} images")
+    print(f"[2/3] augmented copies: {len(pick)} raw images x {copies} copies -> "
+          f"augment RAW image -> preprocess + features ({feature}), on all CPU cores ...")
+    per_img = Parallel(n_jobs=-1, verbose=10, batch_size=4)(
+        delayed(_aug_extract_path)(paths[i], names[i], copies, feature) for i in pick)
+    X = [v for vs in per_img for v in vs]
+    src = [i for i in pick for _ in range(copies)]
     X, src = np.stack(X), np.array(src, dtype=int)
     ya = y[src]
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     np.savez(cache, X=X, y=ya, src=src)
+    print(f"[2/3] augmented copies: done, saved to cache {os.path.basename(cache)}")
     return X, ya, src
 
 
@@ -125,16 +141,19 @@ if __name__ == "__main__":
         return P.build_model(args.model, args.pca).set_params(**overrides)
 
     names, paths, y = load_labeled_dataset(args.data)
+    print(f"data: {args.data}  |  feature: {args.feature}  |  model: {args.model}  |  "
+          f"pca: {args.pca}")
     X = get_features(names, paths, args.feature, args.refresh)
-    print(f"X = {X.shape}, model={args.model}, pca={args.pca}, feature={args.feature}")
 
     aug_classes = sorted({int(c) for c in args.augment_classes.split(",") if c.strip()})
     if args.augment > 0:
         Xa, ya, src = get_aug_features(names, paths, y, args.feature, args.augment,
                                        set(aug_classes), args.refresh)
-        print(f"augmented: +{len(ya)} images ({args.augment} per image of class {aug_classes})")
     else:
+        print("[2/3] augmented copies: none (no --augment)")
         Xa, ya, src = X[:0], y[:0], np.empty(0, dtype=int)
+    print(f"      total: {len(y)} real + {len(ya)} copies = {len(y) + len(ya)} images, "
+          f"{X.shape[1]} features each")
     note = args.note
     if args.augment > 0:
         note = f"{note} [augment {args.augment}x class {aug_classes}]".strip()
@@ -147,6 +166,8 @@ if __name__ == "__main__":
             raise SystemExit(f"{e} not in folds.json - re-run make_folds.py")
         oof = np.empty_like(y)                    # out-of-fold prediction for every image
         scores = []
+        print(f"[3/3] cross-validation ({len(set(fold))} folds, grouped by track); "
+              f"copies only train, scoring uses real images only")
         for k in sorted(set(fold)):
             tr, va = fold != k, fold == k
             tra = tr[src]                         # copies whose ORIGINAL is a training image
@@ -154,14 +175,17 @@ if __name__ == "__main__":
                                  np.concatenate([y[tr], ya[tra]]))
             oof[va] = m.predict(X[va])            # validate on real images only
             scores.append(f1_score(y[va], oof[va], average="weighted"))
-            print(f"  fold {k}: weighted F1 = {scores[-1]:.4f}")
-        print(f"mean {np.mean(scores):.4f} +- {np.std(scores):.4f}")
-        report(y, oof, f"{args.model} pca={args.pca} {args.feature} (out-of-fold)")
+            print(f"  fold {k}: trained on {int(tr.sum())} real + {int(tra.sum())} copies, "
+                  f"scored on {int(va.sum())} real -> weighted F1 = {scores[-1]:.4f}")
+        print(f"mean over folds {np.mean(scores):.4f} +- {np.std(scores):.4f}")
+        report(y, oof, f"{args.model} pca={args.pca} {args.feature} "
+                       f"(out-of-fold, {len(y)} real images)")
         if not args.no_log:
             log_experiment(args.feature, args.model,
                            make_model(), args.pca,
                            scores, y, oof, note)
     else:
+        print(f"[3/3] final fit on all {len(y)} real + {len(ya)} copies (no scoring)")
         model = make_model().fit(np.vstack([X, Xa]), np.concatenate([y, ya]))
         out = args.out or os.path.join(HERE, "models", "model.joblib")
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
