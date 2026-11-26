@@ -32,3 +32,6 @@
 | 28 | 2026-11-26 | e47fc79 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9632 ± 0.0154 | 0.9618 | 0.55 / 0.95 / 0.98 / 0.99 / 0.99 | 0.62 | fresh: hog_hist_clean lr aug3x class0, dataset defects [augment 3x class [0]] |
 | 29 | 2026-11-26 | e47fc79 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9632 ± 0.0154 | 0.9618 | 0.55 / 0.95 / 0.98 / 0.99 / 0.99 | 0.62 | fresh: hog_hist_clean lr aug3x class0, dataset defects [augment 3x class [0]] |
 | 30 | 2026-11-26 | e47fc79 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9632 ± 0.0154 | 0.9618 | 0.55 / 0.95 / 0.98 / 0.99 / 0.99 | 0.62 | fresh: hog_hist_clean lr aug3x class0, dataset defects [augment 3x class [0]] |
+| 31 | 2026-11-26 | 5cc8a87 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9819 ± 0.0084 | 0.9820 | 0.78 / 0.98 / 0.99 / 1.00 / 0.99 | 0.70 | retrain after merging main preprocessing |
+| 32 | 2026-11-26 | 5cc8a87 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9819 ± 0.0084 | 0.9820 | 0.78 / 0.98 / 0.99 / 1.00 / 0.99 | 0.70 | retrain after merging main preprocessing |
+| 33 | 2026-11-26 | 5cc8a87 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9845 ± 0.0088 | 0.9847 | 0.82 / 0.98 / 0.99 / 1.00 / 1.00 | 0.74 | phase1_hog_hist_canonical |
