@@ -31,3 +31,8 @@
 | 27 | 2026-11-26 | 807c717 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9736 ± 0.0177 | 0.9734 | 0.74 / 0.97 / 0.99 / 0.99 / 0.99 | 0.64 | holdout fold 3 (class-0 test track 00000_00005) |
 | 28 | 2026-11-26 | f33cd25 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9786 ± 0.0125 | 0.9787 | 0.82 / 0.97 / 0.99 / 1.00 / 0.99 | 0.74 | hog+hist+canonical |
 | 29 | 2026-11-26 | f33cd25 | cropped_hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9389 ± 0.0120 | 0.9390 | 0.80 / 0.94 / 0.93 / 0.97 / 0.95 | 0.72 | cropped_hog+hist+canonical |
+| 30 | 2026-11-26 | d2cf3e7 | masked_hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9643 ± 0.0116 | 0.9644 | 0.83 / 0.96 / 0.97 / 0.98 / 0.97 | 0.76 | masked_hog+hist+canonical |
+| 31 | 2026-11-26 | d2cf3e7 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9713 ± 0.0109 | 0.9714 | 0.71 / 0.96 / 0.98 / 0.99 / 0.99 | 0.79 | hog+hist+canonical [augment 3x class [0]] |
+| 32 | 2026-11-26 | d2cf3e7 | masked_hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9614 ± 0.0192 | 0.9612 | 0.78 / 0.96 / 0.96 / 0.99 / 0.96 | 0.67 | masked_hog+hist+canonical |
+| 33 | 2026-11-26 | d2cf3e7 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9755 ± 0.0183 | 0.9753 | 0.77 / 0.97 / 0.98 / 1.00 / 0.99 | 0.66 | hog+hist+canonical |
+| 34 | 2026-11-26 | d2cf3e7 | cropped_hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9353 ± 0.0201 | 0.9350 | 0.75 / 0.93 / 0.93 / 0.96 / 0.95 | 0.64 | cropped+hist+canonical |

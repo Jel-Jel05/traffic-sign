@@ -15,6 +15,7 @@ from feature_extraction.canonical_features import (
     cropped_hog_hist_canonical,
     hog_hist_canonical,
     hog_hist_masked,
+    masked_hog_hist_canonical,
 )
 from feature_extraction.config import DEFAULT_CONFIG
 from feature_extraction.feature_set import FeatureSet
@@ -60,6 +61,7 @@ FEATURES = {
     "canonical_only": canonical_only,
     "hog_hist_canonical": hog_hist_canonical,
     "cropped_hog_hist_canonical": cropped_hog_hist_canonical,
+    "masked_hog_hist_canonical": masked_hog_hist_canonical,
 }
 SLOW_FEATURES = {
     "hog_hist_clean",
@@ -67,6 +69,7 @@ SLOW_FEATURES = {
     "canonical_only",
     "hog_hist_canonical",
     "cropped_hog_hist_canonical",
+    "masked_hog_hist_canonical",
 }
 DEFAULT_FEATURE = "hog_hist_clean"
 

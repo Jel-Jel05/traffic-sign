@@ -353,6 +353,7 @@ Reusable `FeatureSet` presets, built once at module import:
 | `canonical_only(bgr)` | canonical inner `hog` (`4x4` cells) + canonical `digit` | `4475` |
 | `hog_hist_canonical(bgr)` | **original image**: raw `hist` + raw `hog` + canonical inner `hog` (`4x4` cells) + canonical `digit` | `12623` |
 | `cropped_hog_hist_canonical(bgr)` | **cropped image**: canonical sign `hist` + `hog` + canonical inner `hog` (`4x4` cells) + canonical `digit` | `7439` |
+| `masked_hog_hist_canonical(bgr)` | **masked original image**: masked `hist` + masked `hog` + canonical inner `hog` (`4x4` cells) + canonical `digit` | `12623` |
 
 Each function returns a 1D `float32` vector. Blank images and extraction exceptions return a deterministic all-zero vector of the same length.
 
@@ -368,6 +369,7 @@ Each function returns a 1D `float32` vector. Blank images and extraction excepti
 | `"canonical_only"` | `canonical_only` |
 | `"hog_hist_canonical"` | `hog_hist_canonical` |
 | `"cropped_hog_hist_canonical"` | `cropped_hog_hist_canonical` |
+| `"masked_hog_hist_canonical"` | `masked_hog_hist_canonical` |
 
 `"dummy"` and `"hog_hist"` are intentionally unchanged so existing `.cache/` entries remain valid. `DEFAULT_FEATURE` remains `"hog_hist"`.
 

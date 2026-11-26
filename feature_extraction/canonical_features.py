@@ -46,6 +46,23 @@ HOG_HIST_CANONICAL_FS = FeatureSet(
     )
 )
 
+# Masked original image: masked hist + masked HOG + canonical inner HOG + digit features.
+MASKED_HOG_HIST_CANONICAL_FS = FeatureSet(
+    FeatureConfig(
+        steps=(
+            FeatureStep(extractor="hist", source="masked"),
+            FeatureStep(extractor="hog", source="masked"),
+            FeatureStep(
+                extractor="hog",
+                source="canonical_inner",
+                config=HoGConfig(pixels_per_cell=(4, 4)),
+                alias="inner_hog",
+            ),
+            FeatureStep(extractor="digit", source="canonical_digit"),
+        )
+    )
+)
+
 # Cropped image: hist + HOG on the canonical sign, plus inner HOG + digit features.
 CROPPED_HOG_HIST_CANONICAL_FS = FeatureSet(
     FeatureConfig(
@@ -105,6 +122,16 @@ def hog_hist_canonical(bgr: np.ndarray) -> np.ndarray:
         return HOG_HIST_CANONICAL_FS.extract_features(preprocess_pipeline(bgr))
     except Exception:
         return _zero(HOG_HIST_CANONICAL_FS)
+
+
+def masked_hog_hist_canonical(bgr: np.ndarray) -> np.ndarray:
+    """Masked hist + masked HOG + canonical inner HOG + digit features."""
+    try:
+        if _is_blank(bgr):
+            return _zero(MASKED_HOG_HIST_CANONICAL_FS)
+        return MASKED_HOG_HIST_CANONICAL_FS.extract_features(preprocess_pipeline(bgr))
+    except Exception:
+        return _zero(MASKED_HOG_HIST_CANONICAL_FS)
 
 
 def cropped_hog_hist_canonical(bgr: np.ndarray) -> np.ndarray:
