@@ -56,27 +56,54 @@ def load_model(model_path=None):
             return bundle
     raise FileNotFoundError(f"model not found: {model_path or 'models/ or the repo root'}")
 
+def _features_one(folder, name, feature):
+    """Feature vector for one image, or None if it fails (the image keeps the fallback class).
+    Module-level and self-contained so joblib worker processes can run it: each worker is a
+    fresh Python, so it must register `traffic_sign` and import cv2/pipeline itself."""
+    try:
+        ensure_package()
+        import cv2
+        import pipeline as P
+        img = cv2.imread(os.path.join(folder, name), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("unreadable image")
+        return P.extract(img, feature)
+    except Exception as e:
+        warn(f"{name}: {type(e).__name__}: {e} -> fallback class {FALLBACK_CLASS}")
+        return None
+
+
+def extract_all(folder, names, feature, parallel):
+    """Features for every image. With parallel=True it uses all CPU cores and falls back
+    to one core if that fails. joblib keeps the input order, so the output is identical."""
+    if parallel:
+        try:
+            from joblib import Parallel, delayed
+            results = Parallel(n_jobs=-1, batch_size=8)(
+                delayed(_features_one)(folder, n, feature) for n in names)
+            if names and all(v is None for v in results):
+                raise RuntimeError("every image failed in the worker processes")
+            return results
+        except Exception as e:                   # never crash: fall back to one core
+            warn(f"parallel feature extraction failed ({type(e).__name__}: {e}); using one core")
+    return [_features_one(folder, n, feature) for n in names]
+
 
 def fill_predictions(folder, names, preds, model_path=None):
     """Predict every readable image; unreadable ones keep the fallback class."""
     ensure_package()
-    import cv2
     import numpy as np
     import pipeline as P
 
     bundle = load_model(model_path)
     model, feature = bundle["model"], bundle["feature"]
 
-    ok_names, vectors = [], []
-    for name in names:
-        try:
-            img = cv2.imread(os.path.join(folder, name), cv2.IMREAD_COLOR)
-            if img is None:
-                raise ValueError("unreadable image")
-            vectors.append(P.extract(img, feature))
-            ok_names.append(name)
-        except Exception as e:
-            warn(f"{name}: {type(e).__name__}: {e} -> fallback class {FALLBACK_CLASS}")
+    # Worker processes take ~40 s to start, so only use them for slow features.
+    parallel = feature in getattr(P, "SLOW_FEATURES", ()) and len(names) > 50
+    results = extract_all(folder, names, feature, parallel)
+
+    ok_names = [n for n, v in zip(names, results) if v is not None]
+    vectors = [v for v in results if v is not None]
     if not vectors:
         return
 
