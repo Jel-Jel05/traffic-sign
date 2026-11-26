@@ -59,7 +59,12 @@ FEATURES = {
     "canonical_only": canonical_only,
     "hog_hist_canonical": hog_hist_canonical,
 }
-SLOW_FEATURES = {"hog_hist_clean"}
+SLOW_FEATURES = {
+    "hog_hist_clean",
+    "hog_hist_masked",
+    "canonical_only",
+    "hog_hist_canonical",
+}
 DEFAULT_FEATURE = "hog_hist_clean"
 
 
