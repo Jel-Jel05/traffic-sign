@@ -10,11 +10,17 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC, LinearSVC
+from feature_extraction.canonical_features import (
+    canonical_only,
+    hog_hist_canonical,
+    hog_hist_masked,
+)
 from feature_extraction.config import DEFAULT_CONFIG
 from feature_extraction.feature_set import FeatureSet
 from preprocessing.preprocess import preprocess
 
 from common import IMG_SIZE, SEED
+from preprocessing.preprocess_pipeline import preprocess_pipeline
 
 #  ------------ features ------------
 def dummy_features(bgr):
@@ -42,8 +48,17 @@ def hog_hist(bgr):
     img = preprocess(preprocess(bgr, method="clahe"), method="bilateral")
     return _feature_set().extract_features(img)
 
+def hog_hist_clean(bgr):
+    return _feature_set().extract_features(preprocess_pipeline(bgr))
 
-FEATURES = {"dummy": dummy_features, "hog_hist": hog_hist}
+FEATURES = {
+    "dummy": dummy_features,
+    "hog_hist": hog_hist,
+    "hog_hist_clean": hog_hist_clean,
+    "hog_hist_masked": hog_hist_masked,
+    "canonical_only": canonical_only,
+    "hog_hist_canonical": hog_hist_canonical,
+}
 DEFAULT_FEATURE = "hog_hist"
 
 
