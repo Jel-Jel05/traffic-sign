@@ -43,9 +43,14 @@ def hog_hist(bgr):
     img = preprocess(preprocess(bgr, method="clahe"), method="bilateral")
     return _feature_set().extract_features(img)
 
+def hog_hist_clean(bgr):
+    from preprocessing.preprocess_pipeline import preprocess_pipeline
+    return _feature_set().extract_features(preprocess_pipeline(bgr))
 
-FEATURES = {"dummy": dummy_features, "hog_hist": hog_hist}
-DEFAULT_FEATURE = "hog_hist"
+
+FEATURES = {"dummy": dummy_features, "hog_hist": hog_hist, "hog_hist_clean": hog_hist_clean}
+SLOW_FEATURES = {"hog_hist_clean"} 
+DEFAULT_FEATURE = "hog_hist_clean"
 
 
 def extract(bgr, feature=DEFAULT_FEATURE):
