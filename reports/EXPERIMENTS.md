@@ -29,3 +29,5 @@
 | 25 | 2026-11-26 | 807c717 | hog_hist_clean | rf | - | class_weight=balanced_subsample, n_estimators=300 | 0.9607 ± 0.0217 | 0.9623 | 0.56 / 0.95 / 0.98 / 1.00 / 0.99 | 0.39 | fresh: hog_hist_clean rf |
 | 26 | 2026-11-26 | 807c717 | hog_hist_clean | knn | - | weights=distance | 0.9279 ± 0.0350 | 0.9297 | 0.26 / 0.92 / 0.96 / 0.99 / 0.95 | 0.17 | fresh: hog_hist_clean knn |
 | 27 | 2026-11-26 | 807c717 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9736 ± 0.0177 | 0.9734 | 0.74 / 0.97 / 0.99 / 0.99 / 0.99 | 0.64 | holdout fold 3 (class-0 test track 00000_00005) |
+| 28 | 2026-11-26 | f33cd25 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9786 ± 0.0125 | 0.9787 | 0.82 / 0.97 / 0.99 / 1.00 / 0.99 | 0.74 | hog+hist+canonical |
+| 29 | 2026-11-26 | f33cd25 | cropped_hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9389 ± 0.0120 | 0.9390 | 0.80 / 0.94 / 0.93 / 0.97 / 0.95 | 0.72 | cropped_hog+hist+canonical |

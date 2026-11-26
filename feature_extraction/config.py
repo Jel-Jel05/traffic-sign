@@ -54,10 +54,18 @@ class DigitConfig:
 
 @dataclass(frozen=True)
 class FeatureStep:
-    """One extractor invocation in a composable feature pipeline."""
+    """One extractor invocation in a composable feature pipeline.
+
+    ``source`` options (see ``ImageContext.resolve`` in feature_set.py):
+        "raw"              original image crop, no mask
+        "masked"           original image crop + segmentation mask
+        "canonical_sign"   sign cropped and warped (Triangles are transformed into equilateral) to 80x80
+        "canonical_inner"  inner pictogram cropped, contrast-normalised, resized to 48x48
+        "canonical_digit"  left digit binarized, cropped, and centered on 32x32
+    """
 
     extractor: str
-    source: str = "raw"
+    source: str = "raw"  # "raw" | "masked" | "canonical_sign" | "canonical_inner" | "canonical_digit"
     config: Any = None
     alias: str | None = None
 

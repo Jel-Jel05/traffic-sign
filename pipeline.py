@@ -12,6 +12,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC, LinearSVC
 from feature_extraction.canonical_features import (
     canonical_only,
+    cropped_hog_hist_canonical,
     hog_hist_canonical,
     hog_hist_masked,
 )
@@ -58,12 +59,14 @@ FEATURES = {
     "hog_hist_masked": hog_hist_masked,
     "canonical_only": canonical_only,
     "hog_hist_canonical": hog_hist_canonical,
+    "cropped_hog_hist_canonical": cropped_hog_hist_canonical,
 }
 SLOW_FEATURES = {
     "hog_hist_clean",
     "hog_hist_masked",
     "canonical_only",
     "hog_hist_canonical",
+    "cropped_hog_hist_canonical",
 }
 DEFAULT_FEATURE = "hog_hist_clean"
 
