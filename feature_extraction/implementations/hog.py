@@ -1,7 +1,7 @@
 import numpy as np
 import cv2
 from skimage.feature import hog
-from traffic_sign.feature_extraction.config import HoGConfig
+from feature_extraction.config import HoGConfig
 
 
 def hog_features(crop: np.ndarray, cfg: HoGConfig, visualise=False, mask: np.ndarray | None = None) -> np.ndarray:
