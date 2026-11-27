@@ -3,6 +3,7 @@
 This module deliberately wraps the project's real implementations:
 
     traffic_sign.preprocessing.preprocess.preprocess
+    traffic_sign.preprocessing.preprocess_pipeline.preprocess_pipeline
     traffic_sign.segmentation.segment.*
     traffic_sign.feature_extraction.feature_set.FeatureSet
     traffic_sign.feature_extraction.implementations.histogram.hist_features
@@ -41,6 +42,7 @@ if str(REPO_PARENT) not in sys.path:
 
 from traffic_sign.common import IMG_SIZE  # noqa: E402
 from traffic_sign.preprocessing.preprocess import preprocess  # noqa: E402
+from traffic_sign.preprocessing.preprocess_pipeline import preprocess_pipeline  # noqa: E402
 from traffic_sign.segmentation import segment as segment_module  # noqa: E402
 from traffic_sign.segmentation.segment import (  # noqa: E402
     COLOR_FLOOR,
@@ -447,6 +449,43 @@ PREPROCESSING = [
     for op in PREPROCESSING_OPS
 ]
 
+PREPROCESSING.append(
+    {
+        "id": "preprocess:pipeline",
+        "category": "preprocessing",
+        "operation": "pipeline",
+        "name": 'preprocess_pipeline()',
+        "short_name": "Full preprocessing pipeline",
+        "function": "traffic_sign.preprocessing.preprocess_pipeline.preprocess_pipeline",
+        "description": (
+            "Team-recommended full pipeline: white-circle and black-spot removal at "
+            "native resolution, resize, LAB-L CLAHE contrast recovery and a bilateral "
+            "denoising pass, all in one call."
+        ),
+        "treatment": True,
+        "params": [
+            SIZE_PARAM,
+            _param(
+                "clean_overlays",
+                "Remove overlays",
+                "bool",
+                True,
+                help="preprocess_pipeline(clean_overlays=...). Enables white-circle and black-spot removal.",
+            ),
+        ],
+        "accepts": [
+            {"port": "image", "label": "BGR uint8 image (H x W x 3)"},
+        ],
+        "produces": "image",
+        "provides": ["image"],
+        "note": (
+            "This is the team's combined pipeline function, not a single treatment. It "
+            "normalises the input to BGR uint8, optionally removes translucent overlays, "
+            "resizes, applies CLAHE on the LAB L channel and finally a bilateral filter."
+        ),
+    }
+)
+
 
 SEGMENTATION = [
     {
@@ -836,6 +875,13 @@ def _validate_params(schema: list[dict[str, Any]], raw: Any) -> dict[str, Any]:
             if value not in spec["choices"]:
                 raise LabError(
                     f"{label} must be one of {spec['choices']}.",
+                    details=f"Received {value!r}.",
+                )
+            out[key] = value
+        elif kind == "bool":
+            if not isinstance(value, bool):
+                raise LabError(
+                    f"{label} must be true or false.",
                     details=f"Received {value!r}.",
                 )
             out[key] = value
@@ -1283,7 +1329,50 @@ def _execute_operation(
     feature: dict[str, Any] | None = None
     primary_url: str | None = None
 
-    if op["category"] == "preprocessing":
+    if op["id"] == "preprocess:pipeline":
+        size = int(stage["params"]["size"])
+        clean_overlays = bool(stage["params"]["clean_overlays"])
+        result = preprocess_pipeline(
+            np.array(data, copy=True),
+            size=size,
+            clean_overlays=clean_overlays,
+        )
+        primary_url = _save_bgr(
+            outdir,
+            exp_id,
+            f"{prefix}_out",
+            result,
+            images,
+            f"preprocess_pipeline(size={size}) output",
+            key="output",
+            kind="image",
+        )
+        metrics = {
+            "pipeline": "preprocess_pipeline",
+            "size": size,
+            "clean_overlays": clean_overlays,
+            "shape": list(result.shape),
+            "dtype": str(result.dtype),
+        }
+        notes.append(
+            "The team's real preprocess_pipeline() was called: optional overlay removal at "
+            "native resolution, resize, LAB-L CLAHE and bilateral denoising."
+        )
+        if not clean_overlays:
+            notes.append(
+                "Overlay removal was disabled, so white glare circles and dark spots were "
+                "left untouched."
+            )
+        artifact = Artifact(
+            stage_id=stage["id"],
+            label=stage["label"],
+            kind="image",
+            data=result,
+            ports=["image"],
+            primary_url=primary_url,
+        )
+
+    elif op["category"] == "preprocessing":
         size = int(stage["params"]["size"])
         method = op["operation"]
         result = preprocess(np.array(data, copy=True), size=size, method=method)

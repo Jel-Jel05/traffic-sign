@@ -229,13 +229,14 @@ OP_INDEX = {
 
 ### 4.2 Parameter schema
 
-`_validate_params()` supports exactly four parameter types:
+`_validate_params()` supports exactly five parameter types:
 
 | `type` | Value | Extra keys |
 |---|---|---|
 | `int` | integer | `min`, `max`, `step`, `help` |
 | `float` | finite number | `min`, `max`, `step`, `help` |
 | `select` | one of `choices` | `choices`, `help` |
+| `bool` | `true` / `false` | `help` |
 | `int_tuple` | list of N integers | `length`, `min`, `max`, `help` |
 
 Example:
@@ -571,7 +572,38 @@ return artifact, {
 }
 ```
 
-### 5.3 Preprocessing checklist
+### 5.3 Built-in full pipeline: `preprocess_pipeline()`
+
+The catalog already exposes the team's combined preprocessing function as:
+
+```text
+id: preprocess:pipeline
+function: traffic_sign.preprocessing.preprocess_pipeline.preprocess_pipeline
+```
+
+It is a standalone Case B operation because it has its own signature and runs
+several steps in a fixed order: overlay removal at native resolution, resize,
+LAB-L CLAHE, then bilateral filtering. Its parameters are:
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `size` | `int` | Square output size forwarded to `preprocess_pipeline(size=...)` |
+| `clean_overlays` | `bool` | Forwarded as `clean_overlays=...`; toggles white-circle and black-spot removal |
+
+The engine calls the real function directly:
+
+```python
+result = preprocess_pipeline(
+    np.array(data, copy=True),
+    size=size,
+    clean_overlays=clean_overlays,
+)
+```
+
+Use `preprocess:pipeline` when you want the recommended end-to-end
+preprocessing.
+
+### 5.4 Preprocessing checklist
 
 - [ ] Implementation added to `traffic_sign/preprocessing/preprocess.py` or a new module.
 - [ ] Method name accepted by `preprocess()` **or** a new descriptor added to `PREPROCESSING`.
