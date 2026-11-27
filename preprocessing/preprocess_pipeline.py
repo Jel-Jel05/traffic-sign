@@ -1,4 +1,4 @@
-"""Team preprocessing pipeline: overlay removal -> resize -> CLAHE -> bilateral.
+"""Team preprocessing pipeline: overlay removal -> lighting -> resize -> CLAHE -> bilateral.
 
 Recommended full pipeline after experimenting:
     from traffic_sign.preprocessing.preprocess_pipeline import preprocess_pipeline
@@ -13,22 +13,34 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from traffic_sign.common import IMG_SIZE
-from traffic_sign.preprocessing.preprocess import (
+try:
+    from traffic_sign.common import IMG_SIZE
+except ImportError:
+    from common import IMG_SIZE
+
+from .preprocess import (
     BlackSpotConfig,
     DEFAULT_BLACK_SPOT_CONFIG,
     DEFAULT_WHITE_CIRCLE_CONFIG,
+    DEFAULT_WHITE_DROP_CONFIG,
     WhiteCircleConfig,
+    WhiteDropConfig,
+    _apply_lab_lightness_preserving_color,
+    compress_bright_ceiling,
+    enhance_bright_sign,
+    enhance_dark_sign,
     remove_black_spots,
     remove_white_circles,
+    remove_white_drops,
+    standardize_lighting,
 )
 
 
 # Reuse one OpenCV CLAHE processor instead of recreating it for every image.
 @lru_cache(maxsize=1)
 def _clahe():
-    """Return a cached 4x4 LAB-lightness CLAHE instance (clipLimit=2.0)."""
-    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    """Return a cached 4x4 LAB-lightness CLAHE instance (clipLimit=1.5)."""
+    return cv2.createCLAHE(clipLimit=1.5, tileGridSize=(4, 4))
 
 
 # Explain: Single validation gate reused across the pipeline. Ensures `img` is a
@@ -102,12 +114,22 @@ def remove_black_overlays(img_bgr, *, config=None, **overrides):
     return remove_black_spots(img_bgr, config=config, **overrides)
 
 
-# Explain: Runs white-circle removal then black-spot removal at the original
-# resolution before resizing or contrast enhancement alters overlay boundaries.
-def remove_image_overlays(img_bgr, *, white_config=None, black_config=None):
-    """Remove both translucent white circles and dark spots before resize."""
+# Explain: Detects synthetic additive 3x3-blurred bulk white rain/salt drops
+# at native resolution and subtracts their gradient-verified streak template
+# cleanly without dulling HSV saturation. Pass `config` (WhiteDropConfig/dict)
+# or keyword overrides to tune detection without altering hardcoded defaults.
+def remove_white_drop_overlays(img_bgr, *, config=None, **overrides):
+    """Remove bulk additive white rain/salt drops at native resolution."""
+    return remove_white_drops(img_bgr, config=config, **overrides)
+
+
+# Explain: Runs white-circle removal, bulk white-drop removal, and black-spot
+# removal at original resolution before resizing or enhancement alters edges.
+def remove_image_overlays(img_bgr, *, white_config=None, black_config=None, drop_config=None):
+    """Remove white circles, bulk white drops, and dark spots before resize."""
     without_white = remove_white_overlays(img_bgr, config=white_config)
-    return remove_black_overlays(without_white, config=black_config)
+    without_drops = remove_white_drop_overlays(without_white, config=drop_config)
+    return remove_black_overlays(without_drops, config=black_config)
 
 
 # Explain: Scales every sign crop to a square `(size, size)` image. Uses
@@ -123,14 +145,14 @@ def resize_image(img_bgr, size=IMG_SIZE):
     return cv2.resize(img_bgr, (size, size), interpolation=interp)
 
 
-# Explain: Converts BGR to LAB and applies 4x4 tiled CLAHE on the lightness (L)
-# channel only. This rescues faint digits in dark or glare-washed crops while
-# leaving hue and color channels intact for downstream red/blue features.
+# Explain: Converts BGR to LAB and applies 4x4 tiled CLAHE (clipLimit=1.5) on the
+# lightness (L) channel only, then transfers brightened luminance with dark-pixel
+# chroma protection so dark or clean signs do not become washed out or noisy.
 def apply_clahe(img_bgr):
-    """Enhance local lightness contrast using LAB-L CLAHE without shifting hues."""
+    """Enhance local lightness contrast using LAB-L CLAHE without washing out colors."""
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    lab[:, :, 0] = _clahe().apply(lab[:, :, 0])
-    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    new_l = _clahe().apply(lab[:, :, 0])
+    return _apply_lab_lightness_preserving_color(img_bgr, lab, new_l, max_gain=2.2)
 
 
 # Explain: Applies an edge-preserving bilateral filter (d=5, sigmaColor=25,
@@ -141,15 +163,56 @@ def apply_bilateral(img_bgr):
     return cv2.bilateralFilter(img_bgr, d=5, sigmaColor=25, sigmaSpace=2)
 
 
+def _apply_pipeline_lighting(
+    out,
+    *,
+    standardize_light,
+    lighting_kwargs,
+    enhance_dark,
+    dark_gamma,
+    dark_clip_limit,
+    dark_max_gain,
+    dark_threshold,
+    enhance_bright,
+    bright_threshold,
+    bright_floor_threshold,
+    bright_max_gain,
+    bright_gamma,
+):
+    """Route Stage 3 lighting between unified `standardize_lighting` and legacy toggles."""
+    use_standard = (not enhance_dark and not enhance_bright) if standardize_light is None else standardize_light
+    if use_standard:
+        return standardize_lighting(out, **(lighting_kwargs or {}))
+    if enhance_dark:
+        out = enhance_dark_sign(
+            out,
+            gamma=dark_gamma,
+            clip_limit=dark_clip_limit,
+            max_gain=dark_max_gain,
+            dark_threshold=dark_threshold,
+        )
+    if enhance_bright:
+        out = enhance_bright_sign(
+            out,
+            bright_threshold=bright_threshold,
+            floor_threshold=bright_floor_threshold,
+            max_gain=bright_max_gain,
+            gamma=bright_gamma,
+        )
+    return out
+
+
 # Explain: Main entry point for the whole team. Takes any supported image
 # array, validates and normalizes it into HxWx3 BGR uint8 (`input_format="rgb"`
 # swaps RGB/RGBA to BGR), and runs the full ordered pipeline:
 #   1) validate_image + to_bgr_uint8
-#   2) remove_image_overlays (white circles + black spots; optionally pass
-#      `white_config` / `black_config` to tune strength)
-#   3) resize_image (square 128x128 by default)
-#   4) apply_clahe (local lightness contrast recovery)
-#   5) apply_bilateral (edge-preserving denoising)
+#   2) remove_image_overlays (white circles + bulk white drops + black spots)
+#   3) photometric lighting standardization (`standardize_lighting` by default,
+#      or legacy `enhance_dark` / `enhance_bright` toggles)
+#   4) resize_image (square 128x128 by default)
+#   5) apply_clahe (color-preserving local lightness contrast recovery)
+#   6) compress_bright_ceiling (when standardize_light enabled: softens glaring white sky)
+#   7) apply_bilateral (edge-preserving denoising that preserves HSV saturation)
 # Returns a new `(size, size, 3)` BGR uint8 image without modifying the input.
 def preprocess_pipeline(
     img_bgr,
@@ -159,14 +222,50 @@ def preprocess_pipeline(
     input_format="bgr",
     white_config=None,
     black_config=None,
+    drop_config=None,
+    standardize_light=None,
+    lighting_kwargs=None,
+    enhance_dark=False,
+    dark_gamma=0.80,
+    dark_clip_limit=0.0,
+    dark_max_gain=4.5,
+    dark_threshold=50.0,
+    enhance_bright=False,
+    bright_threshold=185.0,
+    bright_floor_threshold=55.0,
+    bright_max_gain=3.5,
+    bright_gamma=1.15,
 ):
     """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
     out = to_bgr_uint8(img_bgr, input_format=input_format)
     if clean_overlays:
-        out = remove_image_overlays(out, white_config=white_config, black_config=black_config)
+        out = remove_image_overlays(
+            out,
+            white_config=white_config,
+            black_config=black_config,
+            drop_config=drop_config,
+        )
+    out = _apply_pipeline_lighting(
+        out,
+        standardize_light=standardize_light,
+        lighting_kwargs=lighting_kwargs,
+        enhance_dark=enhance_dark,
+        dark_gamma=dark_gamma,
+        dark_clip_limit=dark_clip_limit,
+        dark_max_gain=dark_max_gain,
+        dark_threshold=dark_threshold,
+        enhance_bright=enhance_bright,
+        bright_threshold=bright_threshold,
+        bright_floor_threshold=bright_floor_threshold,
+        bright_max_gain=bright_max_gain,
+        bright_gamma=bright_gamma,
+    )
     out = resize_image(out, size=size)
     out = apply_clahe(out)
+    use_standard = (not enhance_dark and not enhance_bright) if standardize_light is None else standardize_light
+    if use_standard:
+        out = compress_bright_ceiling(out)
     out = apply_bilateral(out)
     return out
 
@@ -174,13 +273,20 @@ def preprocess_pipeline(
 __all__ = [
     "WhiteCircleConfig",
     "BlackSpotConfig",
+    "WhiteDropConfig",
     "DEFAULT_WHITE_CIRCLE_CONFIG",
     "DEFAULT_BLACK_SPOT_CONFIG",
+    "DEFAULT_WHITE_DROP_CONFIG",
     "preprocess_pipeline",
     "to_bgr_uint8",
     "remove_white_overlays",
     "remove_black_overlays",
+    "remove_white_drop_overlays",
     "remove_image_overlays",
+    "standardize_lighting",
+    "compress_bright_ceiling",
+    "enhance_bright_sign",
+    "enhance_dark_sign",
     "resize_image",
     "apply_clahe",
     "apply_bilateral",
