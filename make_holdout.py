@@ -2,7 +2,13 @@
 Run once. The split is by track (all frames of one physical sign stay on the same side),
 stratified by class, and fixed by SEED, so re-running gives the same split.
 
-Usage: python make_holdout.py --data data --out data_holdout --test-frac 0.15
+Usage: python make_holdout.py --data data --out data_holdout --test-frac 0.15 [--fold 3]
+
+--fold picks which of the round(1/test_frac) grouped folds becomes the test set. Class 0 has
+only 7 tracks, so every fold holds exactly ONE class-0 track and the test score for class 0
+depends on which track that is. Fold 0 holds track 00000_00004, whose frames are all >= 59 px
+tall, much easier than the rest (train recall on frames >= 60 px is 1.00, on < 35 px 0.24).
+Default fold 3 holds 00000_00005 (27-108 px, 12 frames < 35 px), a typical track.
 
 Output:
   <out>/train/<class>/*.png   same layout as data/, use it with train.py --data
@@ -21,12 +27,14 @@ from common import CLASS_NAMES, SEED, load_labeled_dataset
 from make_folds import group_of
 
 
-def split_by_track(names, labels, test_frac):
-    """Return a boolean mask, True = test. Uses one fold of a grouped stratified K-fold."""
+def split_by_track(names, labels, test_frac, fold=3):
+    """Return a boolean mask, True = test. Uses fold `fold` of a grouped stratified K-fold."""
     n_splits = max(2, round(1 / test_frac))
     groups = [group_of(n) for n in names]
     sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
-    _, test_idx = next(sgkf.split(names, labels, groups))
+    if not 0 <= fold < n_splits:
+        raise SystemExit(f"--fold must be in 0..{n_splits - 1}")
+    _, test_idx = list(sgkf.split(names, labels, groups))[fold]
     is_test = np.zeros(len(names), dtype=bool)
     is_test[test_idx] = True
 
@@ -42,6 +50,8 @@ if __name__ == "__main__":
     ap.add_argument("--data", required=True, help="labeled data folder (data/<class>/*.png)")
     ap.add_argument("--out", default="data_holdout")
     ap.add_argument("--test-frac", type=float, default=0.15)
+    ap.add_argument("--fold", type=int, default=3,
+                    help="which grouped fold becomes the test set (see docstring)")
     ap.add_argument("--force", action="store_true", help="delete --out first if it exists")
     args = ap.parse_args()
 
@@ -51,7 +61,7 @@ if __name__ == "__main__":
         shutil.rmtree(args.out)
 
     names, paths, labels = load_labeled_dataset(args.data)
-    is_test = split_by_track(names, labels, args.test_frac)
+    is_test = split_by_track(names, labels, args.test_frac, args.fold)
 
     test_img_dir = os.path.join(args.out, "test", "images")
     os.makedirs(test_img_dir)
