@@ -4,6 +4,10 @@ import numpy as np
 
 from feature_extraction.config import FeatureConfig, FeatureStep, HoGConfig
 from feature_extraction.feature_set import FeatureSet
+from feature_extraction.implementations.color import (
+    SPATIAL_COLOR_DIM,
+    spatial_color_features,
+)
 from preprocessing.preprocess_pipeline import preprocess_pipeline
 
 HOG_HIST_MASKED_FS = FeatureSet(
@@ -80,6 +84,31 @@ CROPPED_HOG_HIST_CANONICAL_FS = FeatureSet(
     )
 )
 
+# Shape + canonical branch without raw RGB hist (paired with unenhanced spatial color).
+HOG_CANONICAL_NO_HIST_FS = FeatureSet(
+    FeatureConfig(
+        steps=(
+            FeatureStep(extractor="hog", source="raw"),
+            FeatureStep(
+                extractor="hog",
+                source="canonical_inner",
+                config=HoGConfig(pixels_per_cell=(4, 4)),
+                alias="inner_hog",
+            ),
+            FeatureStep(extractor="digit", source="canonical_digit"),
+        )
+    )
+)
+
+HOG_COLOR_CANONICAL_GROUPS: dict[str, slice] = {
+    "color": slice(0, SPATIAL_COLOR_DIM),
+    **{
+        name: slice(sl.start + SPATIAL_COLOR_DIM, sl.stop + SPATIAL_COLOR_DIM)
+        for name, sl in HOG_CANONICAL_NO_HIST_FS.feature_groups.items()
+    },
+}
+HOG_COLOR_CANONICAL_DIM: int = SPATIAL_COLOR_DIM + len(HOG_CANONICAL_NO_HIST_FS)
+
 
 def _zero(feature_set: FeatureSet) -> np.ndarray:
     return np.zeros(len(feature_set), dtype=np.float32)
@@ -142,3 +171,12 @@ def cropped_hog_hist_canonical(bgr: np.ndarray) -> np.ndarray:
         return CROPPED_HOG_HIST_CANONICAL_FS.extract_features(preprocess_pipeline(bgr))
     except Exception:
         return _zero(CROPPED_HOG_HIST_CANONICAL_FS)
+
+
+def hog_color_canonical(bgr: np.ndarray) -> np.ndarray:
+    """Unenhanced spatial chromatic color + raw HOG + canonical inner HOG + digit features."""
+    if _is_blank(bgr):
+        return np.zeros(HOG_COLOR_CANONICAL_DIM, dtype=np.float32)
+    color = spatial_color_features(bgr)
+    shape = HOG_CANONICAL_NO_HIST_FS.extract_features(preprocess_pipeline(bgr))
+    return np.concatenate([color, shape]).astype(np.float32)

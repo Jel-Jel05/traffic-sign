@@ -113,6 +113,9 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="svm",
                     choices=["linsvc", "svm", "rf", "knn", "hgb", "lr"])
     ap.add_argument("--pca", type=float, default=None, help="variance to keep, e.g. 0.95")
+    ap.add_argument("--scaler", default="standard",
+                    choices=["standard", "safe_std", "block_l2", "block_safe_std"],
+                    help="feature scaling mode inside the pipeline (default: standard)")
     ap.add_argument("--final", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="ignore the feature cache")
     ap.add_argument("--note", default="", help="free text saved in EXPERIMENTS.md")
@@ -134,15 +137,16 @@ if __name__ == "__main__":
             v = ast.literal_eval(v)          # 5 -> int, 0.1 -> float, 'l2' -> str
         except (ValueError, SyntaxError):
             pass
-        overrides["clf__" + k] = v
+        overrides[k if "__" in k else "clf__" + k] = v
 
     def make_model():
         """Fresh pipeline with the command-line overrides applied."""
-        return P.build_model(args.model, args.pca).set_params(**overrides)
+        return P.build_model(args.model, args.pca, scaler=args.scaler,
+                             feature=args.feature).set_params(**overrides)
 
     names, paths, y = load_labeled_dataset(args.data)
     print(f"data: {args.data}  |  feature: {args.feature}  |  model: {args.model}  |  "
-          f"pca: {args.pca}")
+          f"scaler: {args.scaler}  |  pca: {args.pca}")
     X = get_features(names, paths, args.feature, args.refresh)
 
     aug_classes = sorted({int(c) for c in args.augment_classes.split(",") if c.strip()})

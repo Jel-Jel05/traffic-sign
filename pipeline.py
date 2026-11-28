@@ -3,6 +3,7 @@ Owner: Member D. Only add/remove feature blocks here after the val F1 says it he
 """
 import cv2
 import numpy as np
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import PCA
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -11,8 +12,10 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC, LinearSVC
 from feature_extraction.canonical_features import (
+    HOG_COLOR_CANONICAL_GROUPS,
     canonical_only,
     cropped_hog_hist_canonical,
+    hog_color_canonical,
     hog_hist_canonical,
     hog_hist_masked,
     masked_hog_hist_canonical,
@@ -60,6 +63,7 @@ FEATURES = {
     "hog_hist_masked": hog_hist_masked,
     "canonical_only": canonical_only,
     "hog_hist_canonical": hog_hist_canonical,
+    "hog_color_canonical": hog_color_canonical,
     "cropped_hog_hist_canonical": cropped_hog_hist_canonical,
     "masked_hog_hist_canonical": masked_hog_hist_canonical,
 }
@@ -68,10 +72,23 @@ SLOW_FEATURES = {
     "hog_hist_masked",
     "canonical_only",
     "hog_hist_canonical",
+    "hog_color_canonical",
     "cropped_hog_hist_canonical",
     "masked_hog_hist_canonical",
 }
 DEFAULT_FEATURE = "hog_hist_clean"
+
+# Default per-group weights for block-balanced scaling.
+DEFAULT_BLOCK_WEIGHTS = {
+    "color": 0.35,
+    "hist": 0.35,
+    "hog": 1.0,
+    "inner_hog": 0.73,
+    "digit": 0.0,
+}
+FEATURE_GROUPS = {
+    "hog_color_canonical": HOG_COLOR_CANONICAL_GROUPS,
+}
 
 
 def extract(bgr, feature=DEFAULT_FEATURE):
@@ -79,10 +96,76 @@ def extract(bgr, feature=DEFAULT_FEATURE):
     return FEATURES[feature](bgr)
 
 
+class BlockNormalizer(BaseEstimator, TransformerMixin):
+    """Feature-group normalizer preventing high-dim HOG dominance and tiny-std z-score blowups.
+
+    Modes:
+      - "block_l2": L2-normalize each feature group per sample, then multiply by its weight.
+      - "safe_std": StandardScaler with variance floor `min_scale` and z-score clipping `[-clip, clip]`.
+      - "block_safe_std": safe_std per feature, then rescale each block by w * sqrt(max_dim / dim)
+        so every group gets balanced L2 budget while keeping features O(1) for L-BFGS convergence.
+    """
+
+    def __init__(self, mode="block_safe_std", groups=None, weights=None, min_scale=0.05, clip=8.0):
+        self.mode = mode
+        self.groups = groups
+        self.weights = weights
+        self.min_scale = min_scale
+        self.clip = clip
+
+    def _resolved_groups(self, n_features):
+        if self.groups:
+            return list(self.groups.items())
+        return [("all", slice(0, n_features))]
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype=np.float32)
+        self.n_features_in_ = X.shape[1]
+        if self.mode in ("safe_std", "block_safe_std"):
+            mean = X.mean(axis=0, dtype=np.float64)
+            var = ((X - mean.astype(np.float32)) ** 2).mean(axis=0, dtype=np.float64)
+            self.mean_ = mean.astype(np.float32)
+            # Floor std so near-constant masked corner cells never blow up on OOD inputs.
+            self.scale_ = np.maximum(np.sqrt(var), float(self.min_scale)).astype(np.float32)
+        return self
+
+    def transform(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        if self.mode in ("safe_std", "block_safe_std"):
+            Z = X - self.mean_
+            Z /= self.scale_
+            if self.clip is not None:
+                c = float(self.clip)
+                np.clip(Z, -c, c, out=Z)
+            if self.mode == "safe_std":
+                return Z
+            weights = self.weights or {}
+            resolved = self._resolved_groups(Z.shape[1])
+            max_dim = max(sl.stop - sl.start for _, sl in resolved)
+            for name, sl in resolved:
+                dim = sl.stop - sl.start
+                w = float(weights.get(name, 1.0))
+                Z[:, sl] *= np.float32(w * np.sqrt(max_dim / max(dim, 1)))
+            return Z
+
+        if self.mode == "block_l2":
+            out = np.empty_like(X, dtype=np.float32)
+            weights = self.weights or {}
+            for name, sl in self._resolved_groups(X.shape[1]):
+                w = np.float32(weights.get(name, 1.0))
+                block = X[:, sl]
+                norms = np.linalg.norm(block, axis=1, keepdims=True)
+                out[:, sl] = np.where(norms > 1e-8, block / np.maximum(norms, np.float32(1e-8)) * w, np.float32(0.0))
+            return out
+
+        raise ValueError(f"unknown BlockNormalizer mode {self.mode!r}")
+
+
 # ------------ model ------------
-def build_model(kind="svm", pca=None):
+def build_model(kind="svm", pca=None, scaler="standard", feature=None):
     """scaler -> (optional PCA) -> classifier, as ONE sklearn Pipeline.
     pca: None, or a float in (0,1) = fraction of variance to keep.
+    scaler: "standard" (default), "safe_std", "block_l2", or "block_safe_std".
     Fitting everything inside the Pipeline means CV never leaks validation statistics
     into the scaler/PCA.
     """
@@ -99,7 +182,14 @@ def build_model(kind="svm", pca=None):
     }
     if kind not in clfs:
         raise ValueError(f"unknown model {kind!r}; choose from {list(clfs)}")
-    steps = [("scale", StandardScaler())]
+    if scaler == "standard":
+        scale_step = StandardScaler()
+    elif scaler in ("safe_std", "block_l2", "block_safe_std"):
+        groups = FEATURE_GROUPS.get(feature)
+        scale_step = BlockNormalizer(mode=scaler, groups=groups, weights=dict(DEFAULT_BLOCK_WEIGHTS))
+    else:
+        raise ValueError(f"unknown scaler {scaler!r}")
+    steps = [("scale", scale_step)]
     if pca:
         steps.append(("pca", PCA(n_components=pca, svd_solver="full", random_state=SEED)))
     steps.append(("clf", clfs[kind]()))

@@ -35,3 +35,4 @@
 | 31 | 2026-11-26 | 5cc8a87 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9819 ± 0.0084 | 0.9820 | 0.78 / 0.98 / 0.99 / 1.00 / 0.99 | 0.70 | retrain after merging main preprocessing |
 | 32 | 2026-11-26 | 5cc8a87 | hog_hist_clean | lr | - | class_weight=balanced, max_iter=2000 | 0.9819 ± 0.0084 | 0.9820 | 0.78 / 0.98 / 0.99 / 1.00 / 0.99 | 0.70 | retrain after merging main preprocessing |
 | 33 | 2026-11-26 | 5cc8a87 | hog_hist_canonical | lr | - | class_weight=balanced, max_iter=2000 | 0.9845 ± 0.0088 | 0.9847 | 0.82 / 0.98 / 0.99 / 1.00 / 1.00 | 0.74 | phase1_hog_hist_canonical |
+| 34 | 2026-11-28 | 4938c6c | hog_color_canonical | lr | - | C=0.005, class_weight=balanced, max_iter=2000 | 0.9847 ± 0.0108 | 0.9851 | 0.79 / 0.98 / 1.00 / 1.00 / 1.00 | 0.68 | phase1: spatial color + block_safe_std |
