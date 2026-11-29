@@ -1,6 +1,13 @@
 """OWNER: Member A (Robustness).
 Contract: augment(img_bgr, rng: np.random.Generator) -> img_bgr (same shape/dtype)
-Simulates the dataset's defects so the classifier sees more variety at training time.
+Hard multi-defect acquisition augmentation covering:
+  - salt & pepper impulse noise (3-10%)
+  - square/rectangular white glare patches & smooth radial glare/fog
+  - multiple small black cutout boxes & opaque occluders
+  - strong rotations (+-12..25 deg), perspective tilt, zoom-out, and shifts
+  - heavy Gaussian, directional motion, and box blurs
+  - strong Gaussian sensor noise, blocky pixelation, and harsh JPEG compression
+  - 1-defect (40%), 2-defect (42%), and 3-defect (18%) cross-category mixtures
 Used by train.py only (never at prediction time).
 
 Preview: python augment.py data/0/00000_00000_00000.png   -> writes augment_preview.png
@@ -11,167 +18,386 @@ import cv2
 import numpy as np
 
 
-DEFECT_PROBS = {"none": 0.10, "occluder": 0.30, "glare": 0.22, "streaks": 0.18, "pixelate": 0.10, "rotate": 0.10}
-SECOND_DEFECT_PROB = 0.25 
-BLUR_PROB = 0.20
-NOISE_PROB = 0.30
-SMALL = 40 
-DARK = 70
-MAX_DIGIT_COVER = 0.4 
+# Cross-category defect probabilities (sampled without repeating categories in mixtures).
+DEFECT_PROBS = {
+    "salt_pepper": 0.14,
+    "sq_white_glare": 0.14,
+    "black_boxes": 0.15,
+    "hard_rotate": 0.14,
+    "hard_blur": 0.14,
+    "gauss_noise": 0.11,
+    "smooth_glare": 0.09,
+    "pixelate_jpeg": 0.09,
+}
 
-def _geometry(img, rng):
-    """Small rotation, zoom and shift in one warp. No flips: a mirrored '20' is not a sign."""
+# Mixture depth: 40% single strong defect, 42% pair, 18% triple across distinct categories.
+MIXTURE_COUNTS = (1, 2, 3)
+MIXTURE_PROBS = (0.40, 0.42, 0.18)
+
+# Categories prevent redundant stacking (e.g. two blurs or two noises on the same copy).
+DEFECT_CATEGORY = {
+    "hard_rotate": "geom",
+    "hard_blur": "blur",
+    "pixelate_jpeg": "blur",
+    "black_boxes": "occl",
+    "sq_white_glare": "glare",
+    "smooth_glare": "glare",
+    "salt_pepper": "noise",
+    "gauss_noise": "noise",
+}
+
+SMALL = 34
+DARK = 65
+BRIGHT = 175
+MAX_DIGIT_COVER = 0.34
+
+
+def _light_geometry(img, rng):
+    """Light alignment jitter when hard_rotate is not in the mixture."""
     h, w = img.shape[:2]
-    m = cv2.getRotationMatrix2D((w / 2, h / 2), rng.uniform(-10, 10), rng.uniform(0.9, 1.1))
-    m[0, 2] += rng.uniform(-0.08, 0.08) * w
-    m[1, 2] += rng.uniform(-0.08, 0.08) * h
-    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR,
-                          borderMode=cv2.BORDER_REFLECT_101)
+    ang = float(rng.uniform(-6.0, 6.0))
+    scale = float(rng.uniform(0.92, 1.08))
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, scale)
+    m[0, 2] += float(rng.uniform(-0.05, 0.05)) * w
+    m[1, 2] += float(rng.uniform(-0.05, 0.05)) * h
+    return cv2.warpAffine(
+        img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+    )
 
 
-def _photometric(img, rng, dark):
-    """Contrast, brightness and gamma. Dark images are only brightened (gamma <= 1)."""
+def _photometric(img, rng, mean_luma):
+    """Contrast, brightness, gamma, uneven illumination, and mild white-balance jitter."""
     f = img.astype(np.float32) / 255.0
-    f = f * rng.uniform(0.7, 1.3) + rng.uniform(-0.12, 0.12)
-    gamma = rng.uniform(0.6, 1.0) if dark else rng.uniform(0.7, 1.4)
-    f = np.clip(f, 0.0, 1.0) ** gamma
+    if mean_luma < DARK:
+        # Don't crush already-dark signs into pure black.
+        alpha = float(rng.uniform(0.88, 1.38))
+        beta = float(rng.uniform(-0.03, 0.14))
+        gamma = float(rng.uniform(0.62, 1.0))
+    elif mean_luma > BRIGHT:
+        # Don't bleach already sun-flared signs into pure white.
+        alpha = float(rng.uniform(0.65, 1.05))
+        beta = float(rng.uniform(-0.12, 0.03))
+        gamma = float(rng.uniform(0.95, 1.45))
+    else:
+        alpha = float(rng.uniform(0.68, 1.32))
+        beta = float(rng.uniform(-0.10, 0.10))
+        gamma = float(rng.uniform(0.70, 1.40))
+    f = np.clip(f * alpha + beta, 0.0, 1.0) ** gamma
+    gains = rng.uniform(0.88, 1.12, size=(1, 1, 3)).astype(np.float32)
+    f = np.clip(f * gains, 0.0, 1.0)
+    if rng.random() < 0.25:
+        h, w = img.shape[:2]
+        ang = float(rng.uniform(0.0, 2.0 * np.pi))
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        g = ((xx / max(w, 1) - 0.5) * np.cos(ang) + (yy / max(h, 1) - 0.5) * np.sin(ang)) + 0.5
+        lo = float(rng.uniform(0.55 if mean_luma < DARK else 0.35, 0.70))
+        hi = float(rng.uniform(1.02, 1.12 if mean_luma > BRIGHT else 1.30))
+        f = np.clip(f * (lo + (hi - lo) * np.clip(g, 0.0, 1.0))[..., None], 0.0, 1.0)
     return (f * 255.0).round().astype(np.uint8)
 
 
-def _blur(img, rng):
-    k = int(rng.choice([3, 5]))
-    return cv2.GaussianBlur(img, (k, k), 0)
+def _hard_rotate(img, rng, scale_strength=1.0, **_):
+    """Strong rotation (+-12..25 deg), zoom-out/in, shift, and optional mild perspective."""
+    h, w = img.shape[:2]
+    sign = -1.0 if rng.random() < 0.5 else 1.0
+    ang = sign * float(rng.uniform(10.0, 24.0)) * scale_strength
+    zoom = float(rng.uniform(0.72, 1.14))
+    shift = 0.11 * scale_strength
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, zoom)
+    m[0, 2] += float(rng.uniform(-shift, shift)) * w
+    m[1, 2] += float(rng.uniform(-shift, shift)) * h
+    if rng.random() < 0.50:
+        out = cv2.warpAffine(
+            img, m, (w, h), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
+        )
+    else:
+        out = cv2.warpAffine(
+            img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+    # Optional mild perspective tilt (off-angle camera).
+    if rng.random() < 0.40:
+        j = 0.07 * scale_strength
+        src = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+        dst = src + np.column_stack([
+            rng.uniform(-j, j, 4) * w,
+            rng.uniform(-j, j, 4) * h,
+        ]).astype(np.float32)
+        pm = cv2.getPerspectiveTransform(src, dst)
+        out = cv2.warpPerspective(out, pm, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return out
 
 
-def _noise(img, rng):
-    n = rng.normal(0.0, rng.uniform(3, 10), img.shape)
-    return np.clip(img.astype(np.float32) + n, 0, 255).astype(np.uint8)
+def _hard_blur(img, rng, scale_strength=1.0, **_):
+    """Heavy Gaussian, directional motion, or box/defocus blur scaled to resolution."""
+    side = min(img.shape[:2])
+    mode = int(rng.integers(0, 3))
+    if mode == 0:
+        hi = (1.15 if side < 40 else (1.75 if side < 55 else 2.4)) * scale_strength
+        lo = min(0.70, hi * 0.6)
+        sigma = float(rng.uniform(lo, max(lo + 0.1, hi)))
+        return cv2.GaussianBlur(img, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    if mode == 1:
+        choices = [3] if side < 38 else ([3, 5] if side < 52 else [5, 7, 9])
+        k = int(rng.choice(choices))
+        if scale_strength < 0.9 and k > 5:
+            k = 5
+        kernel = np.zeros((k, k), np.float32)
+        kernel[k // 2, :] = 1.0 / k
+        ang = float(rng.uniform(0.0, 180.0))
+        m = cv2.getRotationMatrix2D((k / 2.0 - 0.5, k / 2.0 - 0.5), ang, 1.0)
+        kernel = cv2.warpAffine(kernel, m, (k, k))
+        s = float(kernel.sum())
+        if s > 1e-6:
+            kernel /= s
+        return cv2.filter2D(img, -1, kernel)
+    k = 3 if (side < 50 or scale_strength < 0.9) else int(rng.choice([3, 5]))
+    return cv2.blur(img, (k, k))
 
-def _occluder(img, rng):
-    """Dark polygon (often self-intersecting), opaque or semi-transparent.
-    Redrawn until it hides at most MAX_DIGIT_COVER of the central disc, where the digit
-    is; if no try fits, the image is returned without an occluder."""
+
+def _salt_pepper(img, rng, scale_strength=1.0, **_):
+    """Strong salt-and-pepper impulse noise (3-9% pixels flipped to 0 or 255)."""
+    h, w = img.shape[:2]
+    out = img.copy()
+    amount = float(rng.uniform(0.03, 0.09)) * scale_strength
+    if rng.random() < 0.75:
+        # Monochrome impulses (classic black/white salt & pepper).
+        r = rng.random((h, w))
+        out[r < amount * 0.5] = 0
+        out[r > 1.0 - amount * 0.5] = 255
+    else:
+        # Per-channel impulses (chromatic sensor dead/hot pixels).
+        r = rng.random((h, w, 3))
+        out[r < amount * 0.5] = 0
+        out[r > 1.0 - amount * 0.5] = 255
+    return out
+
+
+def _gauss_noise(img, rng, scale_strength=1.0, **_):
+    """Strong realistic sensor noise (luminance-correlated + chroma, damped on tiny/dark signs)."""
+    side = min(img.shape[:2])
+    damp = 1.0
+    if float(img.mean()) < DARK:
+        damp *= 0.70
+    if side < 42:
+        damp *= 0.78
+    sigma = float(rng.uniform(12.0, 28.0)) * scale_strength * damp
+    # Mix correlated luminance grain (70%) + independent RGB chroma noise (30%) so digits remain readable.
+    h, w = img.shape[:2]
+    luma_n = rng.normal(0.0, sigma * 0.84, (h, w, 1)).astype(np.float32)
+    chroma_n = rng.normal(0.0, sigma * 0.55, (h, w, 3)).astype(np.float32)
+    return np.clip(img.astype(np.float32) + luma_n + chroma_n, 0.0, 255.0).astype(np.uint8)
+
+
+def _sq_white_glare(img, rng, scale_strength=1.0, centre_used=None, **_):
+    """1-3 bright square/rectangular white glare patches (crisp or softly feathered)."""
     h, w = img.shape[:2]
     centre = np.zeros((h, w), np.uint8)
-    cv2.circle(centre, (w // 2, h // 2), max(1, int(0.25 * min(h, w))), 1, -1)
-    for _ in range(5):
-        n = int(rng.integers(4, 10))
-        cx, cy = rng.uniform(0.25, 0.75) * w, rng.uniform(0.25, 0.75) * h
-        spread = rng.uniform(0.5, 0.9) * min(h, w)
-        pts = np.stack([cx + rng.uniform(-1, 1, n) * spread,
-                        cy + rng.uniform(-1, 1, n) * spread], 1)
-        pts = np.round(pts).astype(np.int32)
-        mask = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(mask, [pts], 1, lineType=cv2.LINE_8)
-        if (mask & centre).sum() <= MAX_DIGIT_COVER * centre.sum():
-            break
-    else:
-        return img
-    color = int(rng.integers(0, 50))
-    alpha = float(rng.uniform(0.7, 1.0))
-    layer = img.copy()
-    cv2.fillPoly(layer, [pts], (color, color, color), lineType=cv2.LINE_8)
-    return cv2.addWeighted(layer, alpha, img, 1 - alpha, 0)
+    cv2.circle(centre, (w // 2, h // 2), max(1, int(0.24 * min(h, w))), 1, -1)
+    centre_area = max(int(centre.sum()), 1)
 
-
-def _glare(img, rng):
-    """1-3 translucent white discs from concentric rings, with occasional '+' sparkles."""
-    h, w = img.shape[:2]
     out = img.astype(np.float32)
-    for _ in range(int(rng.integers(1, 4))):
-        cx, cy = int(rng.uniform(0.1, 0.9) * w), int(rng.uniform(0.1, 0.9) * h)
-        r = rng.uniform(0.3, 0.7) * min(h, w)
-        rings = int(rng.integers(3, 6))
-        a = float(rng.uniform(0.10, 0.18))
-        for i in range(rings):                  # smaller rings add more white
-            mask = np.zeros((h, w), np.uint8)
-            cv2.circle(mask, (cx, cy), max(1, int(r * (1 - i / rings))), 1, -1,
-                       lineType=cv2.LINE_8)
-            m = mask.astype(bool)
-            out[m] = out[m] * (1 - a) + 255 * a
-        for _ in range(int(rng.integers(0, 2))):
-            sx = int(np.clip(cx + rng.normal(0, r / 3), 0, w - 1))
-            sy = int(np.clip(cy + rng.normal(0, r / 3), 0, h - 1))
-            s = max(1, int(round(min(h, w) / 25)))
-            cv2.line(out, (sx - s, sy), (sx + s, sy), (255, 255, 255), 1, cv2.LINE_8)
-            cv2.line(out, (sx, sy - s), (sx, sy + s), (255, 255, 255), 1, cv2.LINE_8)
-    return np.clip(out, 0, 255).astype(np.uint8)
+    n_boxes = int(rng.integers(1, 4))
+    acc_centre = np.zeros((h, w), np.uint8) if centre_used is None else centre_used
+    bright_damp = 0.75 if float(img.mean()) > BRIGHT else 1.0
+    for _ in range(n_boxes):
+        placed = None
+        for _try in range(6):
+            cand = np.zeros((h, w), np.uint8)
+            # Square or rectangular glare box.
+            bh = max(3, int(round(rng.uniform(0.16, 0.44) * h * scale_strength)))
+            bw = bh if rng.random() < 0.60 else max(3, int(round(rng.uniform(0.16, 0.46) * w * scale_strength)))
+            bw = min(bw, w)
+            bh = min(bh, h)
+            y0 = int(rng.integers(0, max(1, h - bh + 1)))
+            x0 = int(rng.integers(0, max(1, w - bw + 1)))
+            if rng.random() < 0.35:
+                # Slightly rotated white glare square.
+                cx, cy = x0 + bw / 2.0, y0 + bh / 2.0
+                rect = ((cx, cy), (float(bw), float(bh)), float(rng.uniform(-35.0, 35.0)))
+                pts = np.round(cv2.boxPoints(rect)).astype(np.int32)
+                cv2.fillConvexPoly(cand, pts, 1, lineType=cv2.LINE_8)
+            else:
+                cand[y0:y0 + bh, x0:x0 + bw] = 1
+            if int(((acc_centre | cand) & centre).sum()) <= MAX_DIGIT_COVER * centre_area:
+                placed = cand
+                acc_centre |= cand
+                break
+        if placed is None:
+            continue
+        mask_f = placed.astype(np.float32)
+        if rng.random() < 0.45:
+            mask_f = cv2.GaussianBlur(mask_f, (3, 3), 0)
+        alpha = float(rng.uniform(0.55, 0.95)) * bright_damp * mask_f
+        white_val = float(rng.uniform(238.0, 255.0))
+        out = out * (1.0 - alpha[..., None]) + white_val * alpha[..., None]
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
-def _streaks(img, rng):
-    """Short parallel white dashes (rain/snow), same angle within an image."""
+def _black_boxes(img, rng, scale_strength=1.0, centre_used=None, **_):
+    """Multiple small black cutout boxes (CoarseDropout) or opaque occluder blocks/polygons."""
     h, w = img.shape[:2]
-    ang = np.deg2rad(rng.uniform(30, 70) * rng.choice([-1, 1]))
-    length = rng.uniform(0.10, 0.18) * min(h, w)
-    thick = max(1, int(round(min(h, w) / 30)))
-    val = int(rng.integers(190, 250))
-    alpha = float(rng.uniform(0.6, 0.9))
+    centre = np.zeros((h, w), np.uint8)
+    cv2.circle(centre, (w // 2, h // 2), max(1, int(0.24 * min(h, w))), 1, -1)
+    centre_area = max(int(centre.sum()), 1)
+
+    acc_centre = np.zeros((h, w), np.uint8) if centre_used is None else centre_used
+    mask = np.zeros((h, w), np.uint8)
+    if rng.random() < 0.65:
+        # 2-6 scattered small black boxes (Cutout / CoarseDropout).
+        n_boxes = int(rng.integers(2, 7))
+        for _ in range(n_boxes):
+            for _try in range(6):
+                cand = np.zeros((h, w), np.uint8)
+                bh = max(2, int(round(rng.uniform(0.10, 0.24) * h * scale_strength)))
+                bw = max(2, int(round(rng.uniform(0.10, 0.24) * w * scale_strength)))
+                y0 = int(rng.integers(0, max(1, h - bh + 1)))
+                x0 = int(rng.integers(0, max(1, w - bw + 1)))
+                cand[y0:y0 + bh, x0:x0 + bw] = 1
+                if int(((acc_centre | mask | cand) & centre).sum()) <= MAX_DIGIT_COVER * centre_area:
+                    mask |= cand
+                    break
+    else:
+        # Single larger opaque block or dark polygon occluder.
+        for _try in range(6):
+            cand = np.zeros((h, w), np.uint8)
+            if rng.random() < 0.50:
+                bh = max(3, int(round(rng.uniform(0.24, 0.50) * h * scale_strength)))
+                bw = max(3, int(round(rng.uniform(0.24, 0.50) * w * scale_strength)))
+                y0 = int(rng.integers(0, max(1, h - bh + 1)))
+                x0 = int(rng.integers(0, max(1, w - bw + 1)))
+                cand[y0:y0 + bh, x0:x0 + bw] = 1
+            else:
+                n = int(rng.integers(4, 9))
+                cx = float(rng.uniform(0.15, 0.85) * w)
+                cy = float(rng.uniform(0.15, 0.85) * h)
+                spread = float(rng.uniform(0.30, 0.62) * min(h, w) * scale_strength)
+                pts = np.stack(
+                    [cx + rng.uniform(-1.0, 1.0, n) * spread,
+                     cy + rng.uniform(-1.0, 1.0, n) * spread],
+                    axis=1,
+                )
+                cv2.fillPoly(cand, [np.round(pts).astype(np.int32)], 1, lineType=cv2.LINE_8)
+            if int(((acc_centre | cand) & centre).sum()) <= MAX_DIGIT_COVER * centre_area:
+                mask = cand
+                break
+
+    if not np.any(mask):
+        return img
+    acc_centre |= mask
+    color = int(rng.integers(0, 40))
+    alpha = float(rng.uniform(0.88, 1.0))
     layer = img.copy()
-    for _ in range(int(rng.integers(6, 16))):
-        x, y = rng.uniform(0, w), rng.uniform(0, h)
-        dx, dy = np.cos(ang) * length / 2, np.sin(ang) * length / 2
-        cv2.line(layer, (int(x - dx), int(y - dy)), (int(x + dx), int(y + dy)),
-                 (val, val, val), thick, cv2.LINE_8)
-    return cv2.addWeighted(layer, alpha, img, 1 - alpha, 0)
+    layer[mask > 0] = (color, color, color)
+    return cv2.addWeighted(layer, alpha, img, 1.0 - alpha, 0.0)
 
 
-def _pixelate(img, rng):
+def _smooth_glare(img, rng, scale_strength=1.0, **_):
+    """Strong radial Gaussian glare hotspots or heavy atmospheric fog/washout."""
     h, w = img.shape[:2]
-    f = float(rng.uniform(1.8, 3.0))
-    small = cv2.resize(img, (max(2, int(w / f)), max(2, int(h / f))),
-                       interpolation=cv2.INTER_AREA)
-    return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+    f = img.astype(np.float32)
+    bright_damp = 0.60 if float(img.mean()) > BRIGHT else 1.0
+    if rng.random() < 0.68:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        for _ in range(int(rng.integers(1, 4))):
+            cx = float(rng.uniform(0.08, 0.92) * w)
+            cy = float(rng.uniform(0.08, 0.92) * h)
+            sig = float(rng.uniform(0.22, 0.48) * min(h, w))
+            peak = float(rng.uniform(0.48, 0.85)) * scale_strength * bright_damp
+            a = peak * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sig * sig))
+            f = f * (1.0 - a[..., None]) + 255.0 * a[..., None]
+    else:
+        a = float(rng.uniform(0.32, 0.56)) * scale_strength * bright_damp
+        veil = float(rng.uniform(195.0, 240.0))
+        f = f * (1.0 - a) + veil * a
+    return np.clip(f, 0.0, 255.0).astype(np.uint8)
 
 
-def _rotate(img, rng):
-    """Rotation with black corners, as in the dataset."""
+def _pixelate_jpeg(img, rng, scale_strength=1.0, **_):
+    """Strong pixelation, harsh JPEG compression (q=8..30), or both."""
     h, w = img.shape[:2]
-    ang = float(rng.uniform(5, 15) * rng.choice([-1, 1]))
-    m = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
-    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR,
-                          borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+    out = img
+    do_pix = min(h, w) >= SMALL and rng.random() < 0.65
+    do_jpg = (not do_pix) or rng.random() < 0.45
+    if do_pix:
+        factor = float(rng.uniform(1.8, 3.0)) * scale_strength
+        sw = max(10, int(round(w / max(factor, 1.2))))
+        sh = max(10, int(round(h / max(factor, 1.2))))
+        if sw < w or sh < h:
+            small = cv2.resize(out, (sw, sh), interpolation=cv2.INTER_AREA)
+            out = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+    if do_jpg:
+        q = int(rng.integers(8, 32))
+        ok, enc = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if ok:
+            dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+            if dec is not None:
+                out = dec
+    return out
 
 
-DEFECTS = {"occluder": _occluder, "glare": _glare, "streaks": _streaks,
-           "pixelate": _pixelate, "rotate": _rotate}
+DEFECTS = {
+    "salt_pepper": _salt_pepper,
+    "sq_white_glare": _sq_white_glare,
+    "black_boxes": _black_boxes,
+    "hard_rotate": _hard_rotate,
+    "hard_blur": _hard_blur,
+    "gauss_noise": _gauss_noise,
+    "smooth_glare": _smooth_glare,
+    "pixelate_jpeg": _pixelate_jpeg,
+}
+
+# Physical order: geometry -> blur -> occlusions/glare -> sensor noise -> compression.
+APPLY_ORDER = (
+    "hard_rotate",
+    "hard_blur",
+    "black_boxes",
+    "sq_white_glare",
+    "smooth_glare",
+    "gauss_noise",
+    "salt_pepper",
+    "pixelate_jpeg",
+)
 
 
 def augment_with_info(img_bgr, rng):
-    """Like augment(), but also returns the list of what was applied (for previews)."""
-    small = min(img_bgr.shape[:2]) < SMALL
-    out = _photometric(_geometry(img_bgr, rng), rng, dark=img_bgr.mean() < DARK)
-
+    """Apply a 1-, 2-, or 3-defect mixture across distinct categories and return applied names."""
+    n_defects = int(rng.choice(MIXTURE_COUNTS, p=MIXTURE_PROBS))
     names = list(DEFECT_PROBS)
     probs = np.array([DEFECT_PROBS[n] for n in names], dtype=float)
-    if small:                                   # a tiny image pixelated loses its digit
-        probs[names.index("pixelate")] = 0.0
-    probs /= probs.sum()
 
-    applied = []
-    first = names[int(rng.choice(len(names), p=probs))]
-    if first != "none":
-        out = DEFECTS[first](out, rng)
-        applied.append(first)
-        if rng.random() < SECOND_DEFECT_PROB:
-            p2 = probs.copy()
-            p2[names.index("none")] = 0.0
-            p2[names.index(first)] = 0.0
-            if p2.sum() > 0:
-                second = names[int(rng.choice(len(names), p=p2 / p2.sum()))]
-                out = DEFECTS[second](out, rng)
-                applied.append(second)
-    if not small and rng.random() < BLUR_PROB:
-        out = _blur(out, rng)
-        applied.append("blur")
-    if rng.random() < NOISE_PROB:
-        out = _noise(out, rng)
-        applied.append("noise")
-    return out, applied
+    chosen = []
+    used_cats = set()
+    for _ in range(n_defects):
+        p = probs.copy()
+        for i, n in enumerate(names):
+            if DEFECT_CATEGORY[n] in used_cats:
+                p[i] = 0.0
+        if p.sum() <= 0.0:
+            break
+        p /= p.sum()
+        pick = names[int(rng.choice(len(names), p=p))]
+        chosen.append(pick)
+        used_cats.add(DEFECT_CATEGORY[pick])
+
+    # Apply in realistic imaging order (geometry first, noise/compression last).
+    ordered = [d for d in APPLY_ORDER if d in chosen]
+    out = img_bgr if "hard_rotate" in ordered else _light_geometry(img_bgr, rng)
+    out = _photometric(out, rng, mean_luma=float(img_bgr.mean()))
+
+    # Gently temper individual severity when stacking 3 defects, and share center-digit budget
+    # between black boxes and white glare squares so digits stay human-readable.
+    strength = 1.0 if len(ordered) == 1 else (0.90 if len(ordered) == 2 else 0.80)
+    centre_used = np.zeros(out.shape[:2], np.uint8)
+    for d in ordered:
+        out = DEFECTS[d](out, rng, scale_strength=strength, centre_used=centre_used)
+    return out, ordered
 
 
 def augment(img_bgr, rng):
-    """One random variant of a raw BGR image, same shape and dtype."""
+    """One random hard-augmented variant of a raw BGR image, same shape and dtype."""
     return augment_with_info(img_bgr, rng)[0]
+
 
 if __name__ == "__main__":
     img = cv2.imread(sys.argv[1], cv2.IMREAD_COLOR)
@@ -179,20 +405,18 @@ if __name__ == "__main__":
         raise SystemExit(f"cannot read {sys.argv[1]}")
     rng = np.random.default_rng(0)
     T = 128
-    short = {"occluder": "occ", "glare": "glare", "streaks": "streak",
-             "pixelate": "pix", "rotate": "rot", "blur": "blur", "noise": "noise"}
 
     def tile(im, text):
         t = cv2.resize(im, (T, T), interpolation=cv2.INTER_NEAREST)
         band = np.full((16, T, 3), 255, np.uint8)
-        cv2.putText(band, text, (3, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (0, 0, 0), 1,
+        cv2.putText(band, text[:24], (3, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.28, (0, 0, 0), 1,
                     cv2.LINE_AA)
         return np.vstack([band, t])
 
     tiles = [tile(img, "original")]
     for _ in range(11):
         out, applied = augment_with_info(img, rng)
-        tiles.append(tile(out, "+".join(short[a] for a in applied) or "light only"))
+        tiles.append(tile(out, "+".join(applied)))
     grid = np.vstack([np.hstack(tiles[r * 4:(r + 1) * 4]) for r in range(3)])
     cv2.imwrite("augment_preview.png", grid)
     print("wrote augment_preview.png (top-left is the original; captions = defects added)")

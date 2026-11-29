@@ -122,8 +122,15 @@ class BlockNormalizer(BaseEstimator, TransformerMixin):
         X = np.asarray(X, dtype=np.float32)
         self.n_features_in_ = X.shape[1]
         if self.mode in ("safe_std", "block_safe_std"):
-            mean = X.mean(axis=0, dtype=np.float64)
-            var = ((X - mean.astype(np.float32)) ** 2).mean(axis=0, dtype=np.float64)
+            n, d = X.shape
+            s1 = np.zeros(d, dtype=np.float64)
+            s2 = np.zeros(d, dtype=np.float64)
+            for i in range(0, n, 2048):
+                chunk = X[i:i + 2048].astype(np.float64)
+                s1 += chunk.sum(axis=0)
+                s2 += (chunk * chunk).sum(axis=0)
+            mean = s1 / max(n, 1)
+            var = np.maximum(s2 / max(n, 1) - mean * mean, 0.0)
             self.mean_ = mean.astype(np.float32)
             # Floor std so near-constant masked corner cells never blow up on OOD inputs.
             self.scale_ = np.maximum(np.sqrt(var), float(self.min_scale)).astype(np.float32)
