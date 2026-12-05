@@ -3,8 +3,10 @@ Owner: Member D. Only add/remove feature blocks here after the val F1 says it he
 """
 import cv2
 import numpy as np
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import PCA
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import KNeighborsClassifier
@@ -168,10 +170,53 @@ class BlockNormalizer(BaseEstimator, TransformerMixin):
         raise ValueError(f"unknown BlockNormalizer mode {self.mode!r}")
 
 
+class LRSVMEnsemble(BaseEstimator, ClassifierMixin):
+    """Soft-voting ensemble blending full-dim L2 LogisticRegression with PCA + calibrated RBF-SVM.
+    Both branches consume the shared outer scaler output so scaling runs only once.
+    """
+
+    def __init__(self, lr_C=0.0001, pca_components=400, svm_C=10.0,
+                 lr_weight=0.6, svm_weight=0.4, random_state=SEED):
+        self.lr_C = lr_C
+        self.pca_components = pca_components
+        self.svm_C = svm_C
+        self.lr_weight = lr_weight
+        self.svm_weight = svm_weight
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=np.float32)
+        self.lr_ = LogisticRegression(
+            C=self.lr_C, max_iter=2000, class_weight="balanced"
+        ).fit(X, y)
+        self.classes_ = self.lr_.classes_
+        self.pca_ = PCA(
+            n_components=self.pca_components, svd_solver="randomized",
+            random_state=self.random_state,
+        ).fit(X)
+        Xp = self.pca_.transform(X).astype(np.float32)
+        self.svm_ = CalibratedClassifierCV(
+            SVC(kernel="rbf", C=self.svm_C, gamma="scale",
+                class_weight="balanced", random_state=self.random_state),
+            cv=3, method="sigmoid", ensemble=False,
+        ).fit(Xp, y)
+        return self
+
+    def predict_proba(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        p_lr = self.lr_.predict_proba(X)
+        p_svm = self.svm_.predict_proba(self.pca_.transform(X).astype(np.float32))
+        total = float(self.lr_weight) + float(self.svm_weight)
+        return (float(self.lr_weight) * p_lr + float(self.svm_weight) * p_svm) / total
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
 # ------------ model ------------
 def build_model(kind="svm", pca=None, scaler="standard", feature=None):
     """scaler -> (optional PCA) -> classifier, as ONE sklearn Pipeline.
-    pca: None, or a float in (0,1) = fraction of variance to keep.
+    pca: None, float in (0,1) = variance fraction, or int >= 1 = fixed components.
     scaler: "standard" (default), "safe_std", "block_l2", or "block_safe_std".
     Fitting everything inside the Pipeline means CV never leaks validation statistics
     into the scaler/PCA.
@@ -186,6 +231,8 @@ def build_model(kind="svm", pca=None, scaler="standard", feature=None):
         "lr": lambda: LogisticRegression(max_iter=2000, class_weight="balanced"),
         "linsvc": lambda: LinearSVC(C=0.01, class_weight="balanced", random_state=SEED,
                                     dual="auto", max_iter=10000),
+        "lda": lambda: LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto"),
+        "lr_svm": lambda: LRSVMEnsemble(random_state=SEED),
     }
     if kind not in clfs:
         raise ValueError(f"unknown model {kind!r}; choose from {list(clfs)}")
@@ -198,6 +245,9 @@ def build_model(kind="svm", pca=None, scaler="standard", feature=None):
         raise ValueError(f"unknown scaler {scaler!r}")
     steps = [("scale", scale_step)]
     if pca:
-        steps.append(("pca", PCA(n_components=pca, svd_solver="full", random_state=SEED)))
+        if pca >= 1:
+            steps.append(("pca", PCA(n_components=int(pca), svd_solver="randomized", random_state=SEED)))
+        else:
+            steps.append(("pca", PCA(n_components=pca, svd_solver="full", random_state=SEED)))
     steps.append(("clf", clfs[kind]()))
     return Pipeline(steps)
