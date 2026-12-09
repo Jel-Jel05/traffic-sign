@@ -37,14 +37,20 @@ def _poisson_neumann_dct(gx, gy):
     div[:, 1:] += gx
     div[:-1, :] -= gy
     div[1:, :] += gy
+    # cv2.dct only implements even sizes, but real signs (and the downscaled
+    # samples above) can have odd dimensions. Replicate-pad to even, solve on the
+    # padded grid, then crop back so odd-sized images no longer crash.
+    ph, pw = h + (h & 1), w + (w & 1)
+    if (ph, pw) != (h, w):
+        div = cv2.copyMakeBorder(div, 0, ph - h, 0, pw - w, cv2.BORDER_REPLICATE)
     rhs_dct = cv2.dct(div)
-    yy = np.arange(h, dtype=np.float32)[:, None]
-    xx = np.arange(w, dtype=np.float32)[None, :]
-    denom = (2.0 - 2.0 * np.cos(np.pi * yy / h)) + (2.0 - 2.0 * np.cos(np.pi * xx / w))
+    yy = np.arange(ph, dtype=np.float32)[:, None]
+    xx = np.arange(pw, dtype=np.float32)[None, :]
+    denom = (2.0 - 2.0 * np.cos(np.pi * yy / ph)) + (2.0 - 2.0 * np.cos(np.pi * xx / pw))
     denom[0, 0] = 1.0
     phi_dct = rhs_dct / denom
     phi_dct[0, 0] = 0.0
-    return cv2.idct(phi_dct)
+    return cv2.idct(phi_dct)[:h, :w]
 
 
 def _icm_refine_shadow_mask(f, mask0, T, *, lam_perim=0.11, cap_ratio=0.80, n_iter=12):
