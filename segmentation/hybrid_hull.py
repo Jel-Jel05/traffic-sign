@@ -13,7 +13,8 @@ import numpy as np
 
 from hybrid_common import (S, as_bgr128, boundary_support,
                            confidence_from_support_fill, fallback_result,
-                           finish_result, render_circle, render_triangle)
+                           finish_result, kasa_circle, render_circle,
+                           render_triangle)
 
 # Chromaticity thresholds are on the 0..255 scale. The loose floor admits
 # faded borders; the stricter one is used only if the loose mask is tiny.
@@ -241,25 +242,44 @@ def _best_circle(hull_mask, near):
     if len(points) < 10:
         return None
     hull_area = int(np.count_nonzero(hull_mask))
-    (cx, cy), r0 = cv2.minEnclosingCircle(points)
+    (cx0, cy0), r0 = cv2.minEnclosingCircle(points)
     if r0 < 0.12 * S:
         return None
 
-    base_area = float(render_circle(cx, cy, r0).sum())
+    # Seed the search from both the enclosing circle (robust to outliers) and
+    # a clipped Kåsa circle (the min enclosing circle inflates around stray
+    # border pixels, which can push an otherwise-round sign outside the
+    # painted ring and score too low to beat a spurious triangle). The Kåsa
+    # seed carries a small penalty so it only wins when clearly superior --
+    # otherwise a Kåsa fit to a triangle outline can steal the decision from a
+    # genuine triangle.
+    cxk, cyk, rk = kasa_circle(points)
+    rk = float(np.clip(rk, 0.85 * r0, 1.20 * r0))
+    KASA_PENALTY = 0.05
+
     best = None
     best_refine = -np.inf
+    best_base_area = 0.0
+    best_is_kasa = False
     # 0.96..1.06 in 1% steps; the +0.001 stop makes np.arange include 1.06.
-    for scale in np.arange(0.96, 1.061, 0.01):
-        G = render_circle(cx, cy, max(1.0, r0 * scale))
-        support = boundary_support(G, near)
-        # Small tie-break in favour of the unscaled enclosing circle.
-        refine = support - 0.015 * abs(scale - 1.0)
-        if refine > best_refine:
-            best_refine = refine
-            best = {"type": "circle", "c": (cx, cy), "r": max(1.0, r0 * scale),
-                    "support": support, "area": float(G.sum())}
+    for cx, cy, rbase, is_kasa in ((cx0, cy0, r0, False), (cxk, cyk, rk, True)):
+        base_area = float(render_circle(cx, cy, rbase).sum())
+        for scale in np.arange(0.96, 1.061, 0.01):
+            G = render_circle(cx, cy, max(1.0, rbase * scale))
+            support = boundary_support(G, near)
+            # Small tie-break in favour of the unscaled enclosing circle.
+            refine = support - 0.015 * abs(scale - 1.0)
+            if refine > best_refine:
+                best_refine = refine
+                best = {"type": "circle", "c": (cx, cy), "r": max(1.0, rbase * scale),
+                        "support": support, "area": float(G.sum())}
+                best_base_area = base_area
+                best_is_kasa = is_kasa
     best["fill"] = float(hull_area) / max(best["area"], 1.0)
-    best["score"] = decision_score({"area": base_area}, hull_area, best["support"])
+    score = decision_score({"area": best_base_area}, hull_area, best["support"])
+    if best_is_kasa:
+        score -= KASA_PENALTY
+    best["score"] = score
     return best
 
 

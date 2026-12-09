@@ -85,8 +85,8 @@ def analyze(bgr):
     if location.shape == "circle":
         cx, cy, r = kasa_circle(points)
         (_, _), r_min = cv2.minEnclosingCircle(points)
-        # Least squares is noisy; keep r within 85%-120% of the enclosing radius.
-        r = float(np.clip(r, 0.85 * r_min, 1.20 * r_min))
+        # Least squares is noisy; keep r within 75%-120% of the enclosing radius.
+        r = float(np.clip(r, 0.75 * r_min, 1.20 * r_min))
         scale, G, support = _refine(
             lambda s: render_circle(cx, cy, max(1.0, r * s)),
             lambda mask: boundary_support(mask, near),
@@ -101,8 +101,8 @@ def analyze(bgr):
         scale, G, support = _refine(
             lambda s: render_triangle(centre + (vertices - centre) * s),
             lambda mask: boundary_support(mask, near),
-            # 0.92..1.08 in 1% steps: triangles are less stable, so allow a wider search.
-            np.arange(0.92, 1.081, 0.01),
+            # 0.86..1.16 in 1% steps: triangles are less stable, so allow a wider search.
+            np.arange(0.86, 1.161, 0.01),
         )
         model = {"type": "triangle", "c": tuple(float(v) for v in centre),
                  "verts": centre + (vertices - centre) * scale}
