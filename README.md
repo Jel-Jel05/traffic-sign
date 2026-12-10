@@ -19,7 +19,7 @@ test set and ranked by **weighted F1** against the other teams.
 |---|---|
 | Preprocessing, augmentation | Working: gated native-res restoration (`acquisition_restoration.py`: impulse median + rain-streak inpaint + channel-cast fix) + overlay/shadow cleanup (`preprocess_pipeline`, scipy odd-DCT fix) + `2×` multi-defect harsh augmentation (`augment.py`) |
 | Features | Working: `clean_hog_color_canonical` (**13,074 dims** = unenhanced 168-dim spatial HSV/LAB color + 8,100 global HOG + 4,356 clean inner HOG + 126 skeleton digit + 324 `left_digit_hog`) |
-| Best model (`models/model.joblib`) | **`M3h` + Acquisition Restoration (`5.4 MB`)**: `BlockNormalizer(block_safe_std)` + `HierarchicalClassifier` (`C=0.0001`, `stage2_C=0.005`, `stage2_equalize=False`) — 5-fold track CV **0.9907 ± 0.0048**, `Test_filtered` **0.9978 (5 errs)**, 8,700-image All-29 OOD/Stress mean **0.9337**, **all 13,200 unseen tests pooled W-F1 = 0.9550 (S20 recall 71.1%)** |
+| Best model (`models/model.joblib`) | **`M3h_v2` (`5.4 MB`, retrained end-to-end with acquisition restoration)**: `BlockNormalizer(block_safe_std)` + `HierarchicalClassifier` (`C=0.0001`, `stage2_C=0.005`, `stage2_equalize=False`) — 5-fold track CV **0.9912 ± 0.0041** (Class-0 F1 **0.8983**, S20 recall **86.2%**), `Test_filtered` **0.9973 (6 errs)**, `Test_augmented` **0.9852 (33 errs)**, All-29 OOD/Stress **0.9311**, **all 13,200 unseen tests pooled W-F1 = 0.9536 (S20 recall 70.7%)** |
 | `predict.py`, `check_submission.py` | Working and verified deterministic (`RESULT: PASS`) |
 | Phase 1 submission | 10 Dec, 11:59 PM |
 
@@ -205,7 +205,7 @@ python train.py --data data \
 | `M2a`: `lr_svm` (`clean_hog_color`, `d=0,ldh=.3`, 2×) | `0.9888` | `0.8362` | `0.9969` | **`0.9874`** | `0.9212` | `0.77` | `33.2 MB` |
 | `M3b`: `hierarchical` (`Std`, `C=.1/1`, 2×) | `0.9894` | `0.8270` | `0.9947` | `0.9783` | `0.9177` | `0.85` | `9.4 MB` |
 | `M3h` (pre-v2 preproc) | `0.9907` | `0.8518` | **`0.9978`** | `0.9844` | `0.9273` | `0.86` | `5.4 MB` |
-| **`M3h` + Acquisition Restoration (FINAL)** | **`0.9907`** | **`0.8518`** | **`0.9978`** | `0.9840` | **`0.9337`** *(13,200 pooled: **0.9550**)* | **`0.86`** *(13,200 S20-R: **71.1%**)* | **`5.4 MB`** |
+| **`M3h_v2` (FINAL, retrained + restoration)** | **`0.9912`** | **`0.8597`** | `0.9973` | **`0.9852`** | **`0.9311`** *(13,200 pooled: **0.9536**)* | **`0.86`** *(13,200 S20-R: **70.7%**)* | **`5.4 MB`** |
 
 ## 10. Autograder contract (from the project brief)
 

@@ -2,7 +2,7 @@
 
 Owner: abdalrahman Essam
 
-well get your coffee and let's walk through what actually happened here. We got 95% on the hidden test while another team got 97%, and instead of randomly throwing more features or praying to L-BFGS, we sat down, tore the pipeline apart, measured EVERY step (no "trust me bro"), merged the best parts of my work and AFaseeh's work without breaking either one, and ended up with a **5.4 MB** model that hits **0.9907** on 5-fold track-grouped CV and beats every candidate we tested across **13,200** unseen test, stress, OOD, and RGB-shift images.
+well get your coffee and let's walk through what actually happened here. We got 95% on the hidden test while another team got 97%, and instead of randomly throwing more features or praying to L-BFGS, we sat down, tore the pipeline apart, measured EVERY step (no "trust me bro"), merged the best parts of my work and AFaseeh's work without breaking either one, added strictly gated native-resolution restoration (`preprocessing/acquisition_restoration.py`), and ended up with a **5.4 MB** retrained model (`M3h_v2`) that hits **0.9912 ± 0.0041** on 5-fold track-grouped CV (`0.8983` Class-0 F1!), **0.9852** on `Test_augmented` (`33` errs), and **0.9536** pooled W-F1 across **13,200** unseen test, stress, OOD, and RGB-shift images.
 
 Let's trace what was broken, what worked, what flopped, and how to actually run and reproduce the winning model.
 
@@ -126,18 +126,20 @@ We didn't trust one tiny test set. Every candidate was evaluated on:
 | **M3a** (AFaseeh raw `Std`, 0× real only) | `0.9862±0.0116` (`0.823`) | — | `0.9947` (`12e`) | `0.9779/0.9579` (`49`, `16`) | `0.8442` | `0.8587` | `0.9061` | `0.9625` | `0.8765` | — | `9.3M` |
 | **M3b** (AFaseeh raw `Std`, `C=.1/1`, 2×) | `0.9894±0.0051` (**`0.886`**) | `0.8270 / 0.7887` | `0.9947` (`12e`) | `0.9783/0.9552` (`49`, `10`) | `0.8937` | `0.9164` | `0.9342` | **`0.9722`** | `0.9177` | `0.0270 / 0.0655` | `9.4M` |
 | **M3f** (`BSD`, `C=1e-4/5e-4`, `eq=F`, 2×) | *(underfit Stage 2)* | — | `0.9974` (`6e`) | `0.9844/0.9607` (`35`, **`4`**) | **`0.9079`** | **`0.9337`** | **`0.9444`** | `0.9622` | **`0.9289`** | `0.0262 / 0.0661` | **`5.4M`** |
-| **M3h (pre-v2 preproc)** (`BSD`, `C=1e-4/5e-3`, `eq=F`, 2×) | **`0.9907±0.0048`** (`0.880`) | **`0.8518 / 0.8063`** | **`0.9978`** (**`5e`**) | `0.9844/0.9607` (`35`, **`4`**) | `0.9052` | `0.9323` | `0.9433` | `0.9632` | `0.9273` | **`0.0206 / 0.0605`** | **`5.4M`** |
-| **M3h + Acquisition Restoration (FINAL — Option A)** | **`0.9907±0.0048`** (`0.880`) | **`0.8518 / 0.8063`** | **`0.9978`** (**`5e`**) | `0.9840/0.9603` (`36`, `5`) | `0.9049` | **`0.9422`** | **`0.9513`** | **`0.9844`** | **`0.9337`** | `0.0207 / 0.0620` | **`5.4M`** |
+| **M3h (pre-v2 preproc)** (`BSD`, `C=1e-4/5e-3`, `eq=F`, 2×) | `0.9907±0.0048` (`0.880`) | `0.8518 / 0.8063` | **`0.9978`** (**`5e`**) | `0.9844/0.9607` (`35`, **`4`**) | `0.9052` | `0.9323` | `0.9433` | `0.9632` | `0.9273` | `0.0206 / 0.0605` | **`5.4M`** |
+| **M3h (Option A: old W + new preproc)** | `0.9907±0.0048` (`0.880`) | `0.8518 / 0.8063` | **`0.9978`** (**`5e`**) | `0.9840/0.9603` (`36`, `5`) | `0.9049` | **`0.9422`** | **`0.9513`** | **`0.9844`** | **`0.9337`** | `0.0207 / 0.0620` | **`5.4M`** |
+| **M3h_v2 (FINAL — Option B: Retrained + new preproc)** | **`0.9912±0.0041`** (**`0.898`**) | **`0.8597 / 0.8191`** | `0.9973` (`6e`) | **`0.9852/0.9633`** (`33`, `5`) | `0.9044` | `0.9331` | `0.9499` | `0.9843` | `0.9311` | **`0.0197 / 0.0605`** | **`5.4M`** |
 
-### Wait — what did the gated restoration (`preprocessing/acquisition_restoration.py`) add?
+### Wait — what did the gated restoration (`preprocessing/acquisition_restoration.py`) add, and why did we ship retrained `M3h_v2` (Option B)?
 
 We noticed three harsh distortions that `bilateralFilter` and `standardize_lighting` literally couldn't touch:
-- **Salt & pepper impulses** (`F1`): bilateral leaves `0/255` spikes untouched → gated selective median jumped `salt_pepper_8pct` **`0.9536 → 0.9900` (`+3.65%`)** and `combo_blur_sp_boxes` **`0.8752 → 0.8952` (`+1.99%`)**.
-- **Thin diagonal rain streaks** (`F3`): `0 / 2,250` false triggers on clean signs, jumped `heavy_rain_streaks` **`0.8588 → 0.9232` (`+6.44%`)**.
-- **Additive RGB channel floods** (`F4`): 2nd-percentile dark-floor check cancels single-channel casts before color extraction without gray-world washing out true red/blue signs → jumped `high_R` **`0.9389 → 0.9834` (`+4.44%`)**, `high_G` **`0.9898`**, `high_B` **`0.9801`**.
+- **Salt & pepper impulses** (`F1`): bilateral leaves `0/255` spikes untouched → gated selective median jumped `salt_pepper_8pct` **`0.9536 → 0.9867` (`+3.31%`)** and `combo_blur_sp_boxes` **`0.8752 → 0.8864` (`+1.11%`)**.
+- **Thin diagonal rain streaks** (`F3`): `0 / 2,250` false triggers on clean signs, jumped `heavy_rain_streaks` **`0.8588 → 0.9305` (`+7.16%`)**!
+- **Additive RGB channel floods** (`F4`): 2nd-percentile dark-floor check cancels single-channel casts before color extraction without gray-world washing out true red/blue signs → jumped `high_R` **`0.9389 → 0.9832` (`+4.42%`)**, `high_G` **`0.9898`**, `high_B` **`0.9801`**.
 - *(We also tested blur-gated unsharp masking `F2` and REJECTED it — it caused +2 errors on clean `Test_filtered`.)*
 
-And funny plot twist #2: we tested **Option A** (keeping `M3h` weights trained on raw noisy augs + running `F1+F3+F4` at inference) vs **Option B** (retraining `M3h_v2` after `F1` cleaned 2,856 `salt_pepper` aug copies). Retraining softened Gaussian-noise tolerance (`-3.35%` on `gauss_noise_25`), so **Option A won #1 overall pooled Weighted F1 (`0.9550`, `579` errs) and #1 pooled Speed-20 Recall (`71.1%`) across ALL 13,200 unseen test images combined** (`M1: 0.9462 / 65.2%`, `M2a: 0.9476 / 66.2%`, `Old M3h: 0.9510 / 69.5%`, `Option B: 0.9536 / 70.7%`). Boom.
+We compared **Option A** (old `M3h` weights + new preprocess at inference: `0.9550` pooled across all 13,200 tests, `0.9907` CV) vs **Option B (`M3h_v2`, retrained end-to-end on the exact new pipeline)**:
+- We chose **Option B (`M3h_v2`)** so there is **ZERO train/inference pipeline drift** (no risk of synthetic-test selection bias, 100% reproducible by `train.py --final`), AND `M3h_v2` hit our **highest 5-fold CV ever (`0.9912 ± 0.0041`, Class-0 F1 `0.8983` `+1.81%`, Speed-20 recall `86.2%`, `OOF_Aug 0.8597`, lowest overfitting gap `+0.0087 / +0.1235`)**, best **`Test_augmented` (`0.9852 / 33 errs`, Macro `0.9633`)**, best **calibration (`Log-Loss 0.0197 / 0.0605`)**, and **`0.9536` pooled W-F1 / `70.7%` S20 Recall across all 13,200 unseen tests** (`597` errs vs `630` pre-v2 and `688` old `M1`). Boom.
 
 Notice how `M3h` beat every other model on **5 out of 5 individual CV folds** on unseen augmented tracks (`F0=0.8279`, `F1=0.8797`, `F2=0.8383`, `F3=0.8408`, `F4=0.8723`), tied #1 on clean `Test_filtered` (`5` errors out of 2,250), crushed every stress and unseen OOD suite (`+0.61%` to `+0.96%` across 8,700 images), cut Blue-vs-Red confusions (`BR`) down to **4**, and gave **2–3.5× better probability calibration** (`Log-Loss 0.0206 / 0.0605`).
 
