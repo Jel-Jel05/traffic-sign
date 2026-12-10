@@ -111,7 +111,8 @@ if __name__ == "__main__":
     ap.add_argument("--data", required=True)
     ap.add_argument("--feature", default=P.DEFAULT_FEATURE, choices=list(P.FEATURES))
     ap.add_argument("--model", default="svm",
-                    choices=["linsvc", "svm", "rf", "knn", "hgb", "lr"])
+                    choices=["linsvc", "svm", "rf", "knn", "hgb", "lr",
+                             "soft_vote", "hierarchical"])
     ap.add_argument("--pca", type=float, default=None, help="variance to keep, e.g. 0.95")
     ap.add_argument("--final", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="ignore the feature cache")
@@ -134,11 +135,14 @@ if __name__ == "__main__":
             v = ast.literal_eval(v)          # 5 -> int, 0.1 -> float, 'l2' -> str
         except (ValueError, SyntaxError):
             pass
-        overrides["clf__" + k] = v
+        if k.startswith(("weight__", "scale__", "pca__", "clf__")):
+            overrides[k] = v
+        else:
+            overrides["clf__" + k] = v
 
     def make_model():
         """Fresh pipeline with the command-line overrides applied."""
-        return P.build_model(args.model, args.pca).set_params(**overrides)
+        return P.build_model(args.model, args.pca, feature=args.feature).set_params(**overrides)
 
     names, paths, y = load_labeled_dataset(args.data)
     print(f"data: {args.data}  |  feature: {args.feature}  |  model: {args.model}  |  "
