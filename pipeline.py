@@ -111,7 +111,8 @@ DEFAULT_BLOCK_WEIGHTS = {
     "hist": 0.35,
     "hog": 1.0,
     "inner_hog": 0.73,
-    "digit": 0.0,
+    "digit": 1.0,
+    "left_digit_hog": 1.0,
 }
 FEATURE_GROUPS = {
     "hog_color_canonical": HOG_COLOR_CANONICAL_GROUPS,
