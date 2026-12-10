@@ -117,6 +117,42 @@ HOG_COLOR_CANONICAL_GROUPS: dict[str, slice] = {
 }
 HOG_COLOR_CANONICAL_DIM: int = SPATIAL_COLOR_DIM + len(HOG_CANONICAL_NO_HIST_FS)
 
+# Pure wiring: unenhanced spatial color + AFaseeh's cleaned canonical inner/digit/left-digit branch.
+CLEAN_CANONICAL_NO_HIST_FS = FeatureSet(
+    FeatureConfig(
+        canonical=CanonicalConfig(
+            inner_mask_ratio=0.78,
+            drop_border_components=True,
+        ),
+        digit=DigitConfig(use_skeleton=True),
+        steps=(
+            FeatureStep(extractor="hog", source="raw"),
+            FeatureStep(
+                extractor="hog",
+                source="canonical_inner",
+                config=HoGConfig(pixels_per_cell=(4, 4)),
+                alias="inner_hog",
+            ),
+            FeatureStep(extractor="digit", source="canonical_digit"),
+            FeatureStep(
+                extractor="hog",
+                source="canonical_left_digit",
+                config=HoGConfig(pixels_per_cell=(8, 8)),
+                alias="left_digit_hog",
+            ),
+        ),
+    )
+)
+
+CLEAN_HOG_COLOR_CANONICAL_GROUPS: dict[str, slice] = {
+    "color": slice(0, SPATIAL_COLOR_DIM),
+    **{
+        name: slice(sl.start + SPATIAL_COLOR_DIM, sl.stop + SPATIAL_COLOR_DIM)
+        for name, sl in CLEAN_CANONICAL_NO_HIST_FS.feature_groups.items()
+    },
+}
+CLEAN_HOG_COLOR_CANONICAL_DIM: int = SPATIAL_COLOR_DIM + len(CLEAN_CANONICAL_NO_HIST_FS)
+
 # Color hist + canonical inner HOG + digit features (no 8,100-dim outer HOG).
 INNER_HOG_HIST_CANONICAL_FS = FeatureSet(
     FeatureConfig(
@@ -201,6 +237,8 @@ def get_feature_blocks(feature: str) -> list[tuple[str, slice]] | None:
         return None
     if feature == "hog_color_canonical":
         return list(HOG_COLOR_CANONICAL_GROUPS.items())
+    if feature == "clean_hog_color_canonical":
+        return list(CLEAN_HOG_COLOR_CANONICAL_GROUPS.items())
     if feature in ("hog_hist", "hog_hist_clean"):
         if _DEFAULT_FS is None:
             _DEFAULT_FS = FeatureSet(DEFAULT_CONFIG)
@@ -289,6 +327,15 @@ def hog_color_canonical(bgr: np.ndarray) -> np.ndarray:
         return np.zeros(HOG_COLOR_CANONICAL_DIM, dtype=np.float32)
     color = spatial_color_features(bgr)
     shape = HOG_CANONICAL_NO_HIST_FS.extract_features(preprocess_pipeline(bgr))
+    return np.concatenate([color, shape]).astype(np.float32)
+
+
+def clean_hog_color_canonical(bgr: np.ndarray) -> np.ndarray:
+    """Unenhanced spatial color + cleaned canonical inner HOG + skeleton digit + left-digit HOG."""
+    if _is_blank(bgr):
+        return np.zeros(CLEAN_HOG_COLOR_CANONICAL_DIM, dtype=np.float32)
+    color = spatial_color_features(bgr)
+    shape = CLEAN_CANONICAL_NO_HIST_FS.extract_features(preprocess_pipeline(bgr))
     return np.concatenate([color, shape]).astype(np.float32)
 
 
