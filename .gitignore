@@ -14,4 +14,7 @@ docs/
 /preprocessing/experiment_outputs
 
 data_holdout/
+CHANGES_AND_CONCEPTS_GUIDE.md
+*.log
+models/holdout_*.joblib
 # model.joblib is intentionally NOT ignored: the autograder needs it committed
