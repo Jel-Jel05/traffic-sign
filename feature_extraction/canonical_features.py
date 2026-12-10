@@ -16,7 +16,11 @@ from feature_extraction.implementations.color import (
     SPATIAL_COLOR_DIM,
     spatial_color_features,
 )
-from preprocessing.preprocess_pipeline import preprocess_pipeline
+from preprocessing.preprocess_pipeline import (
+    preprocess_pipeline,
+    restore_acquisition_defects,
+    to_bgr_uint8,
+)
 
 HOG_HIST_MASKED_FS = FeatureSet(
     FeatureConfig(
@@ -334,8 +338,11 @@ def clean_hog_color_canonical(bgr: np.ndarray) -> np.ndarray:
     """Unenhanced spatial color + cleaned canonical inner HOG + skeleton digit + left-digit HOG."""
     if _is_blank(bgr):
         return np.zeros(CLEAN_HOG_COLOR_CANONICAL_DIM, dtype=np.float32)
-    color = spatial_color_features(bgr)
-    shape = CLEAN_CANONICAL_NO_HIST_FS.extract_features(preprocess_pipeline(bgr))
+    restored = restore_acquisition_defects(to_bgr_uint8(bgr))
+    color = spatial_color_features(restored)
+    shape = CLEAN_CANONICAL_NO_HIST_FS.extract_features(
+        preprocess_pipeline(restored, restore_defects=False)
+    )
     return np.concatenate([color, shape]).astype(np.float32)
 
 

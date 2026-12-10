@@ -18,6 +18,12 @@ try:
 except ImportError:
     from common import IMG_SIZE
 
+from .acquisition_restoration import (
+    remove_channel_cast,
+    remove_impulse_noise,
+    remove_rain_streaks,
+    restore_acquisition_defects,
+)
 from .preprocess import (
     BlackSpotConfig,
     DEFAULT_BLACK_SPOT_CONFIG,
@@ -218,6 +224,7 @@ def preprocess_pipeline(
     img_bgr,
     *,
     size=IMG_SIZE,
+    restore_defects=True,
     clean_overlays=True,
     input_format="bgr",
     white_config=None,
@@ -239,6 +246,8 @@ def preprocess_pipeline(
     """Run the complete preprocessing pipeline on an image array."""
     validate_image(img_bgr, size=size)
     out = to_bgr_uint8(img_bgr, input_format=input_format)
+    if restore_defects:
+        out = restore_acquisition_defects(out)
     if clean_overlays:
         out = remove_image_overlays(
             out,
@@ -279,6 +288,10 @@ __all__ = [
     "DEFAULT_WHITE_DROP_CONFIG",
     "preprocess_pipeline",
     "to_bgr_uint8",
+    "remove_impulse_noise",
+    "remove_rain_streaks",
+    "remove_channel_cast",
+    "restore_acquisition_defects",
     "remove_white_overlays",
     "remove_black_overlays",
     "remove_white_drop_overlays",
