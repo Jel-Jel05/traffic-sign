@@ -161,3 +161,24 @@ python train.py --data data --model lr --note "best cost/benefit"
 python train.py --data data --model hgb --note "most stable, slow"
 python train.py --data data --model lr --set C=10 --note "C sweep"
 ```
+
+## 11. Update (2026-12-10): Canonical cleanup, left-digit HOG, and hierarchical model
+
+On the holdout-train split (experiments 39–48 in `EXPERIMENTS.md`), cleaning the canonical inner mask (circular interior mask + dropping border-touching components + valley split for wide left digits) and adding skeleton topology + left-digit HOG with a two-stage hierarchical classifier achieved the best CV score and Speed 20 F1:
+
+| Exp | Feature | Model | Weighted F1 (mean ± std) | Speed 20 F1 | Speed 20 recall |
+|---|---|---|---|---|---|
+| 39 | `hog_hist_canonical` | `lr` (C=0.1) | 0.9758 ± 0.0178 | 0.78 | 0.66 |
+| 43 | `clean_hog_hist_canonical` | `lr` (C=0.1) | 0.9837 ± 0.0114 | 0.81 | 0.72 |
+| 46 | `clean_hog_hist_canonical` | `soft_vote` | 0.9837 ± 0.0122 | 0.82 | 0.70 |
+| 44/45/47 | `clean_hog_hist_canonical` | `hierarchical` | 0.9844 ± ~0.011 | 0.83–0.85 | 0.72–0.75 |
+| **48** | **`clean_plus_digit_hog`** | **`hierarchical`** | **0.9858 ± 0.0094** | **0.86** | **0.76** |
+
+On the full `data/raw` dataset (exp 49, commit `d9c50f3`), `clean_plus_digit_hog` + `hierarchical` (with defaults) reached **0.9862 ± 0.0060** mean F1 (**0.9863** pooled, **0.87** Speed 20 F1, **0.79** Speed 20 recall), beating the prior `hog_hist_canonical` + `lr` full-data baseline (exp 38: 0.9842 ± 0.0079, Speed 20 F1 0.83, recall 0.76).
+
+- Most of the gain (+0.008) comes from the canonical cleanup (exp 39 → 43).
+- `HierarchicalClassifier` defaults in `pipeline.py` now match exp 48 (`stage2_blocks=('inner_hog', 'digit', 'left_digit_hog')`, `stage2_equalize=True`, `stage2_C=1.0`, `C=0.1`), and `DEFAULT_FEATURE = "clean_plus_digit_hog"`.
+- Reproduce with:
+  ```bash
+  python train.py --data data_holdout/train --feature clean_plus_digit_hog --model hierarchical
+  ```
