@@ -33,6 +33,38 @@ class HoGConfig:
 
 
 @dataclass(frozen=True)
+class LBPConfig:
+    """Parameters for uniform Local Binary Pattern spatial histograms."""
+
+    radius: int = 1
+    n_points: int = 8
+    method: str = "uniform"
+    grid: int = 4
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class GaborConfig:
+    """Parameters for Gabor filter bank spatial energy features."""
+
+    orientations: int = 6
+    wavelengths: tuple[float, ...] = (4.0, 6.0, 10.0)
+    grid: int = 2
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "GaborConfig":
+        d = d.copy()
+        if "wavelengths" in d:
+            d["wavelengths"] = tuple(d["wavelengths"])
+        return cls(**d)
+
+
+@dataclass(frozen=True)
 class DigitConfig:
     """Parameters for left-digit and inner-pictogram structural features."""
 
@@ -40,6 +72,7 @@ class DigitConfig:
     profile_bins: int = 16
     crossing_lines: int = 6
     inner_zoning_grid: int = 4
+    use_skeleton: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -84,6 +117,10 @@ class FeatureStep:
                 d["config"] = HoGConfig(**cfg)
             elif extractor == "digit":
                 d["config"] = DigitConfig.from_dict(cfg)
+            elif extractor == "lbp":
+                d["config"] = LBPConfig(**cfg)
+            elif extractor == "gabor":
+                d["config"] = GaborConfig.from_dict(cfg)
         return cls(**d)
 
 
@@ -110,6 +147,8 @@ class CanonicalConfig:
 
     digit_split_fraction: float = 0.50
     split_valley_width: int = 5
+    inner_mask_ratio: float = 0.0
+    drop_border_components: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -127,6 +166,8 @@ class FeatureConfig:
     canonical: CanonicalConfig = field(default_factory=CanonicalConfig)
     mask: Optional[MaskConfig] = None
     digit: DigitConfig = field(default_factory=DigitConfig)
+    lbp: LBPConfig = field(default_factory=LBPConfig)
+    gabor: GaborConfig = field(default_factory=GaborConfig)
     steps: tuple[FeatureStep, ...] | None = None
 
     def to_dict(self) -> dict:
@@ -146,6 +187,10 @@ class FeatureConfig:
             d["mask"] = MaskConfig(**d["mask"])
         if "digit" in d and isinstance(d["digit"], dict):
             d["digit"] = DigitConfig.from_dict(d["digit"])
+        if "lbp" in d and isinstance(d["lbp"], dict):
+            d["lbp"] = LBPConfig(**d["lbp"])
+        if "gabor" in d and isinstance(d["gabor"], dict):
+            d["gabor"] = GaborConfig.from_dict(d["gabor"])
         if d.get("steps") is not None:
             d["steps"] = tuple(
                 FeatureStep.from_dict(s) if isinstance(s, dict) else s

@@ -12,8 +12,10 @@ from feature_extraction.config import (
     FeatureStep,
 )
 from feature_extraction.implementations.digit import digit_features
+from feature_extraction.implementations.gabor import gabor_features
 from feature_extraction.implementations.histogram import hist_features
 from feature_extraction.implementations.hog import hog_features
+from feature_extraction.implementations.lbp import lbp_features
 from preprocessing.preprocess import preprocess
 from segmentation.segment import SegResult, segment
 
@@ -23,6 +25,8 @@ EXTRACTORS: dict[str, Callable[[np.ndarray, Any, np.ndarray | None], np.ndarray]
     "hist": hist_features,
     "hog": hog_features,
     "digit": digit_features,
+    "lbp": lbp_features,
+    "gabor": gabor_features,
 }
 
 VALID_SOURCES: frozenset[str] = frozenset({
@@ -31,6 +35,7 @@ VALID_SOURCES: frozenset[str] = frozenset({
     "canonical_sign",
     "canonical_inner",
     "canonical_digit",
+    "canonical_left_digit",
 })
 
 StepSpec = tuple[
@@ -89,6 +94,10 @@ class ImageContext:
         if source == "canonical_digit":
             canonical = self.canonical
             return canonical.left_digit, canonical.inner_binary
+        if source == "canonical_left_digit":
+            canonical = self.canonical
+            digit_u8 = ((canonical.left_digit > 0).astype(np.uint8) * 255)
+            return cv2.cvtColor(digit_u8, cv2.COLOR_GRAY2BGR), None
         raise ValueError(
             f"Unknown feature source '{source}'. "
             f"Available: {sorted(VALID_SOURCES)}"
