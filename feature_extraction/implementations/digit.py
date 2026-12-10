@@ -2,6 +2,7 @@
 
 import cv2
 import numpy as np
+from skimage.morphology import skeletonize
 
 from feature_extraction.config import DigitConfig
 
@@ -166,6 +167,43 @@ def _mask_features(mask: np.ndarray, cfg: DigitConfig) -> np.ndarray:
     )
 
 
+def _skeleton_features(binary: np.ndarray) -> np.ndarray:
+    """Skeleton topology: endpoint/junction counts, normalized length, 2 leftmost endpoints."""
+    h, w = binary.shape
+    ink_area = float(binary.sum())
+    if ink_area == 0.0 or h == 0 or w == 0:
+        return np.zeros((7,), dtype=np.float32)
+
+    skel = skeletonize(binary > 0).astype(np.uint8)
+    skel_len = float(skel.sum())
+    if skel_len == 0.0:
+        return np.zeros((7,), dtype=np.float32)
+
+    kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    neighbors = cv2.filter2D(skel, cv2.CV_8U, kernel, borderType=cv2.BORDER_CONSTANT)
+    on_skel = skel > 0
+    endpoint_mask = on_skel & (neighbors == 1)
+
+    endpoint_count = float(np.count_nonzero(endpoint_mask))
+    junction_count = float(np.count_nonzero(on_skel & (neighbors >= 3)))
+    norm_length = skel_len / float(np.sqrt(max(ink_area, 1.0)))
+
+    ey, ex = np.nonzero(endpoint_mask)
+    coords = [0.0, 0.0, 0.0, 0.0]
+    if ex.size > 0:
+        order = np.lexsort((ey, ex))
+        dx = float(max(w - 1, 1))
+        dy = float(max(h - 1, 1))
+        for i, idx in enumerate(order[:2]):
+            coords[2 * i] = float(ex[idx]) / dx
+            coords[2 * i + 1] = float(ey[idx]) / dy
+
+    return np.asarray(
+        [endpoint_count, junction_count, norm_length, *coords],
+        dtype=np.float32,
+    )
+
+
 def digit_features(
     crop: np.ndarray,
     cfg: DigitConfig,
@@ -204,6 +242,8 @@ def digit_features(
     )
     if mask is not None:
         parts.append(_mask_features(mask, cfg))
+    if cfg.use_skeleton:
+        parts.append(_skeleton_features(binary))
 
     features = np.concatenate(parts) if parts else np.zeros((0,), dtype=np.float32)
     return np.nan_to_num(

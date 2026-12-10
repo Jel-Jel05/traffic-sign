@@ -2,6 +2,7 @@
 
 import cv2
 import numpy as np
+from scipy.fft import dctn, idctn
 
 from .configs import (
     DEFAULT_BLACK_SPOT_CONFIG,
@@ -37,14 +38,19 @@ def _poisson_neumann_dct(gx, gy):
     div[:, 1:] += gx
     div[:-1, :] -= gy
     div[1:, :] += gy
-    rhs_dct = cv2.dct(div)
+    # OpenCV's native fallback (cv::OcvDctImpl) raises on odd dimensions when
+    # Intel IPP is unavailable (e.g. ARM/non-IPP Linux or OpenCV 4.x). Use
+    # SciPy's exact orthogonal DCT-II on odd grids so Neumann sum(div)==0 holds
+    # with zero padding distortion; even grids keep the fast cv2.dct path.
+    odd = bool((h & 1) or (w & 1))
+    rhs_dct = dctn(div, type=2, norm="ortho") if odd else cv2.dct(div)
     yy = np.arange(h, dtype=np.float32)[:, None]
     xx = np.arange(w, dtype=np.float32)[None, :]
     denom = (2.0 - 2.0 * np.cos(np.pi * yy / h)) + (2.0 - 2.0 * np.cos(np.pi * xx / w))
     denom[0, 0] = 1.0
     phi_dct = rhs_dct / denom
     phi_dct[0, 0] = 0.0
-    return cv2.idct(phi_dct)
+    return idctn(phi_dct, type=2, norm="ortho") if odd else cv2.idct(phi_dct)
 
 
 def _icm_refine_shadow_mask(f, mask0, T, *, lam_perim=0.11, cap_ratio=0.80, n_iter=12):
