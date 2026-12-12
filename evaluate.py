@@ -12,7 +12,7 @@ from common import CLASS_NAMES
 
 def report(y_true, y_pred, title=""):
     """Print weighted F1, the confusion matrix and a per-class report. Returns the F1."""
-    labels = sorted(CLASS_NAMES)  # [0, 1, 2, 3, 4], fixed order for every report
+    labels = sorted(CLASS_NAMES)  # [0, 1, ..., 6], fixed order for every report
 
     # The main score we are ranked on.
     f1 = f1_score(y_true, y_pred, average="weighted", labels=labels, zero_division=0)

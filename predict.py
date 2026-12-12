@@ -12,7 +12,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 FALLBACK_CLASS = 1
-VALID_CLASSES = {0, 1, 2, 3, 4}
+VALID_CLASSES = {0, 1, 2, 3, 4, 5, 6}
 MODEL_PATHS = (os.path.join(ROOT, "models", "model.joblib"),
                os.path.join(ROOT, "model.joblib"))
 
@@ -158,7 +158,7 @@ def _predict_proba_safe(model, X):
         return np.asarray(model.predict_proba(X), dtype=np.float64)
     except Exception as e:
         warn(f"batch predict_proba failed ({type(e).__name__}: {e}); predicting one by one")
-        n_cls = len(getattr(model, "classes_", (0, 1, 2, 3, 4)))
+        n_cls = len(getattr(model, "classes_", sorted(VALID_CLASSES)))
         out = np.zeros((len(X), n_cls), dtype=np.float64)
         for i, v in enumerate(X):
             try:
