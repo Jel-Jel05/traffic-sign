@@ -17,9 +17,11 @@ from sklearn.svm import SVC, LinearSVC
 from threadpoolctl import threadpool_limits
 from feature_extraction.canonical_features import (
     CLEAN_HOG_COLOR_CANONICAL_GROUPS,
+    CLEAN_HOG_COLOR_CANONICAL_V2_GROUPS,
     HOG_COLOR_CANONICAL_GROUPS,
     canonical_only,
     clean_hog_color_canonical,
+    clean_hog_color_canonical_v2,
     clean_hog_hist_canonical,
     clean_plus_all3,
     clean_plus_digit_hog,
@@ -79,6 +81,7 @@ FEATURES = {
     "hog_hist_canonical": hog_hist_canonical,
     "hog_color_canonical": hog_color_canonical,
     "clean_hog_color_canonical": clean_hog_color_canonical,
+    "clean_hog_color_canonical_v2": clean_hog_color_canonical_v2,
     "cropped_hog_hist_canonical": cropped_hog_hist_canonical,
     "masked_hog_hist_canonical": masked_hog_hist_canonical,
     "clean_hog_hist_canonical": clean_hog_hist_canonical,
@@ -95,6 +98,7 @@ SLOW_FEATURES = {
     "hog_hist_canonical",
     "hog_color_canonical",
     "clean_hog_color_canonical",
+    "clean_hog_color_canonical_v2",
     "cropped_hog_hist_canonical",
     "masked_hog_hist_canonical",
     "clean_hog_hist_canonical",
@@ -113,10 +117,12 @@ DEFAULT_BLOCK_WEIGHTS = {
     "inner_hog": 0.73,
     "digit": 1.0,
     "left_digit_hog": 1.0,
+    "inner_struct": 1.0,
 }
 FEATURE_GROUPS = {
     "hog_color_canonical": HOG_COLOR_CANONICAL_GROUPS,
     "clean_hog_color_canonical": CLEAN_HOG_COLOR_CANONICAL_GROUPS,
+    "clean_hog_color_canonical_v2": CLEAN_HOG_COLOR_CANONICAL_V2_GROUPS,
 }
 
 
@@ -348,14 +354,22 @@ class SoftVoteClassifier(ClassifierMixin, BaseEstimator):
         return self.estimator_.predict_proba(X)
 
 
+DEFAULT_MERGE_GROUPS = ((0, 1), (3, 6))
+DEFAULT_STAGE2_BLOCKS = {
+    (0, 1): ("inner_hog", "digit", "left_digit_hog"),
+    (3, 6): ("hog", "inner_hog", "inner_struct"),
+}
+
+
 class HierarchicalClassifier(ClassifierMixin, BaseEstimator):
-    """Two-stage classifier: coarse SoftVote, then fine specialist on ``merge_classes``."""
+    """Two-stage classifier: coarse SoftVote, then fine specialists on ``merge_groups``."""
 
     def __init__(
         self,
         blocks=None,
-        stage2_blocks=("inner_hog", "digit", "left_digit_hog"),
-        merge_classes=(0, 1),
+        stage2_blocks=None,
+        merge_groups=DEFAULT_MERGE_GROUPS,
+        merge_classes=None,
         C=0.1,
         stage2_equalize=True,
         stage2_weights=None,
@@ -365,6 +379,7 @@ class HierarchicalClassifier(ClassifierMixin, BaseEstimator):
     ):
         self.blocks = blocks
         self.stage2_blocks = stage2_blocks
+        self.merge_groups = merge_groups
         self.merge_classes = merge_classes
         self.C = C
         self.stage2_equalize = stage2_equalize
@@ -373,34 +388,84 @@ class HierarchicalClassifier(ClassifierMixin, BaseEstimator):
         self.max_iter = max_iter
         self.random_state = random_state
 
-    def _select_stage2(self, X):
-        if not self.stage2_slices_:
+    def _resolve_groups(self):
+        if self.merge_classes is not None:
+            groups = (tuple(self.merge_classes),)
+        elif self.merge_groups is None:
+            groups = ()
+        else:
+            groups = tuple(tuple(g) for g in self.merge_groups)
+
+        seen = set()
+        for g in groups:
+            overlap = seen.intersection(g)
+            if overlap:
+                raise ValueError(f"merge_groups must be pairwise disjoint; overlap on {sorted(overlap)}")
+            seen.update(g)
+        return groups
+
+    def _blocks_for_group(self, group):
+        if self.stage2_blocks is None:
+            return DEFAULT_STAGE2_BLOCKS.get(group)
+        if isinstance(self.stage2_blocks, dict):
+            return self.stage2_blocks.get(group, DEFAULT_STAGE2_BLOCKS.get(group))
+        return tuple(self.stage2_blocks)
+
+    @staticmethod
+    def _value_for_group(val, group, default=None):
+        if isinstance(val, dict):
+            return val.get(group, default)
+        return default if val is None else val
+
+    def _select_stage2(self, X, group):
+        slices = self.stage2_slices_[group]
+        if not slices:
             return X
-        return np.hstack([X[:, sl] for sl in self.stage2_slices_])
+        return np.hstack([X[:, sl] for sl in slices])
 
     def fit(self, X, y):
         y = np.asarray(y)
         self.classes_ = np.sort(np.unique(y))
-        merged_set = set(self.merge_classes)
-        self.merged_present_ = [c for c in self.classes_ if c in merged_set]
-        self.other_classes_ = [c for c in self.classes_ if c not in merged_set]
+        groups = self._resolve_groups()
 
-        if len(self.merged_present_) < 2:
+        self.active_groups_ = []
+        self.group_present_ = {}
+        for g in groups:
+            gp = tuple(c for c in self.classes_ if c in g)
+            if len(gp) >= 2:
+                self.active_groups_.append(g)
+                self.group_present_[g] = gp
+
+        merged_all = {c for gp in self.group_present_.values() for c in gp}
+        self.other_classes_ = [c for c in self.classes_ if c not in merged_all]
+
+        if not self.active_groups_:
             self.stage1_ = SoftVoteClassifier(
                 blocks=self.blocks,
                 C=self.C,
                 max_iter=self.max_iter,
                 random_state=self.random_state,
             ).fit(X, y)
-            self.stage2_ = None
-            self.stage2_slices_ = []
+            self.stage2_models_ = {}
+            self.stage2_slices_ = {}
+            self.class_to_group_ = {}
             return self
 
+        self.group_to_coarse_ = {g: idx for idx, g in enumerate(self.active_groups_)}
+        offset = len(self.active_groups_)
         self.other_to_coarse_ = {
-            c: idx + 1 for idx, c in enumerate(self.other_classes_)
+            c: offset + idx for idx, c in enumerate(self.other_classes_)
+        }
+        self.class_to_group_ = {
+            c: g for g, gp in self.group_present_.items() for c in gp
         }
         y_coarse = np.array(
-            [0 if c in merged_set else self.other_to_coarse_[c] for c in y],
+            [
+                self.group_to_coarse_[self.class_to_group_[c]]
+                if c in self.class_to_group_
+                else self.other_to_coarse_[c]
+                for c in y
+            ],
             dtype=int,
         )
         self.stage1_ = SoftVoteClassifier(
@@ -410,60 +475,74 @@ class HierarchicalClassifier(ClassifierMixin, BaseEstimator):
             random_state=self.random_state,
         ).fit(X, y_coarse)
 
-        rel_blocks = []
-        if self.blocks:
-            self.stage2_slices_ = []
-            offset = 0
-            for name, sl in self.blocks:
-                if name in self.stage2_blocks:
-                    self.stage2_slices_.append(sl)
-                    dims = sl.stop - sl.start
-                    rel_blocks.append((name, slice(offset, offset + dims)))
-                    offset += dims
-        else:
-            self.stage2_slices_ = []
+        self.stage2_models_ = {}
+        self.stage2_slices_ = {}
+        for g in self.active_groups_:
+            target_blocks = self._blocks_for_group(g)
+            slices = []
+            rel_blocks = []
+            if self.blocks:
+                rel_off = 0
+                for name, sl in self.blocks:
+                    if target_blocks is None or name in target_blocks:
+                        slices.append(sl)
+                        dims = sl.stop - sl.start
+                        rel_blocks.append((name, slice(rel_off, rel_off + dims)))
+                        rel_off += dims
+            self.stage2_slices_[g] = slices
 
-        mask = np.isin(y, self.merged_present_)
-        X2 = self._select_stage2(X[mask])
-        y2 = y[mask]
+            mask = np.isin(y, self.group_present_[g])
+            X2 = self._select_stage2(X[mask], g)
+            y2 = y[mask]
 
-        c2 = self.C if self.stage2_C is None else self.stage2_C
-        stage2_clf = SoftVoteClassifier(
-            blocks=rel_blocks or None,
-            C=c2,
-            pca_components=60,
-            pca_min_dims=1000,
-            max_iter=self.max_iter,
-            random_state=self.random_state,
-        )
-        if self.stage2_equalize or self.stage2_weights is not None:
-            self.stage2_ = Pipeline([
-                ("weight", BlockWeighter(
-                    blocks=rel_blocks or None,
-                    equalize=self.stage2_equalize,
-                    weights=self.stage2_weights,
-                )),
-                ("clf", stage2_clf),
-            ])
-        else:
-            self.stage2_ = stage2_clf
-        self.stage2_.fit(X2, y2)
+            c2 = self._value_for_group(self.stage2_C, g, default=self.C)
+            w2 = self._value_for_group(self.stage2_weights, g, default=None)
+            stage2_clf = SoftVoteClassifier(
+                blocks=rel_blocks or None,
+                C=c2,
+                pca_components=60,
+                pca_min_dims=1000,
+                max_iter=self.max_iter,
+                random_state=self.random_state,
+            )
+            if self.stage2_equalize or w2 is not None:
+                model2 = Pipeline([
+                    ("weight", BlockWeighter(
+                        blocks=rel_blocks or None,
+                        equalize=self.stage2_equalize,
+                        weights=w2,
+                    )),
+                    ("clf", stage2_clf),
+                ])
+            else:
+                model2 = stage2_clf
+            model2.fit(X2, y2)
+            self.stage2_models_[g] = model2
         return self
 
     def predict_proba(self, X):
         p1 = self.stage1_.predict_proba(X)
-        if self.stage2_ is None:
+        if not self.stage2_models_:
             return p1
 
-        p2 = self.stage2_.predict_proba(self._select_stage2(X))
         s1_idx = {c: i for i, c in enumerate(self.stage1_.classes_)}
-        s2_idx = {c: i for i, c in enumerate(self.stage2_.classes_)}
-        merged_prob = p1[:, s1_idx[0]]
+        p2_map = {
+            g: self.stage2_models_[g].predict_proba(self._select_stage2(X, g))
+            for g in self.active_groups_
+        }
+        s2_idx_map = {
+            g: {c: i for i, c in enumerate(self.stage2_models_[g].classes_)}
+            for g in self.active_groups_
+        }
 
         probs = np.zeros((X.shape[0], len(self.classes_)), dtype=np.float64)
         for col, c in enumerate(self.classes_):
-            if c in s2_idx:
-                probs[:, col] = merged_prob * p2[:, s2_idx[c]]
+            if c in self.class_to_group_:
+                g = self.class_to_group_[c]
+                probs[:, col] = (
+                    p1[:, s1_idx[self.group_to_coarse_[g]]]
+                    * p2_map[g][:, s2_idx_map[g][c]]
+                )
             else:
                 probs[:, col] = p1[:, s1_idx[self.other_to_coarse_[c]]]
         return probs
@@ -494,6 +573,8 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
     def __init__(
         self,
         blocks=None,
+        merge_groups=DEFAULT_MERGE_GROUPS,
+        stage2_blocks=None,
         hier_C=0.0001,
         stage2_C=0.005,
         stage2_equalize=False,
@@ -501,6 +582,7 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
         pca_components=400,
         svm_C=5.0,
         digit_scale=0.0,
+        inner_struct_scale=0.0,
         ldh_scale=0.3,
         w_hier=0.45,
         w_lr=0.30,
@@ -513,6 +595,8 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
         random_state=SEED,
     ):
         self.blocks = blocks
+        self.merge_groups = merge_groups
+        self.stage2_blocks = stage2_blocks
         self.hier_C = hier_C
         self.stage2_C = stage2_C
         self.stage2_equalize = stage2_equalize
@@ -520,6 +604,7 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
         self.pca_components = pca_components
         self.svm_C = svm_C
         self.digit_scale = digit_scale
+        self.inner_struct_scale = inner_struct_scale
         self.ldh_scale = ldh_scale
         self.w_hier = w_hier
         self.w_lr = w_lr
@@ -538,6 +623,9 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
             for name, sl in self.blocks:
                 if name == "digit":
                     clean_mask[sl] = np.float32(self.digit_scale)
+                    lda_raw_slices.append(sl)
+                elif name == "inner_struct":
+                    clean_mask[sl] = np.float32(self.inner_struct_scale)
                     lda_raw_slices.append(sl)
                 elif name == "left_digit_hog":
                     clean_mask[sl] = np.float32(self.ldh_scale)
@@ -558,6 +646,8 @@ class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
 
         self.hier_ = HierarchicalClassifier(
             blocks=self.blocks,
+            stage2_blocks=self.stage2_blocks,
+            merge_groups=self.merge_groups,
             C=self.hier_C,
             stage2_C=self.stage2_C,
             stage2_equalize=self.stage2_equalize,

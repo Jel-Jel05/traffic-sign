@@ -36,6 +36,7 @@ VALID_SOURCES: frozenset[str] = frozenset({
     "canonical_inner",
     "canonical_digit",
     "canonical_left_digit",
+    "canonical_inner_binary",
 })
 
 StepSpec = tuple[
@@ -98,6 +99,9 @@ class ImageContext:
             canonical = self.canonical
             digit_u8 = ((canonical.left_digit > 0).astype(np.uint8) * 255)
             return cv2.cvtColor(digit_u8, cv2.COLOR_GRAY2BGR), None
+        if source == "canonical_inner_binary":
+            canonical = self.canonical
+            return canonical.inner_binary, None
         raise ValueError(
             f"Unknown feature source '{source}'. "
             f"Available: {sorted(VALID_SOURCES)}"
