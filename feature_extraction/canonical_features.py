@@ -13,7 +13,9 @@ from feature_extraction.config import (
 )
 from feature_extraction.feature_set import FeatureSet
 from feature_extraction.implementations.color import (
+    CORE_RING_COLOR_DIM,
     SPATIAL_COLOR_DIM,
+    core_ring_color_features,
     spatial_color_features,
 )
 from preprocessing.preprocess_pipeline import (
@@ -157,6 +159,17 @@ CLEAN_HOG_COLOR_CANONICAL_GROUPS: dict[str, slice] = {
 }
 CLEAN_HOG_COLOR_CANONICAL_DIM: int = SPATIAL_COLOR_DIM + len(CLEAN_CANONICAL_NO_HIST_FS)
 
+_COLOR_AND_CORE_DIM: int = SPATIAL_COLOR_DIM + CORE_RING_COLOR_DIM
+CLEAN_HOG_COLOR_CORE_CANONICAL_GROUPS: dict[str, slice] = {
+    "color": slice(0, SPATIAL_COLOR_DIM),
+    "core_color": slice(SPATIAL_COLOR_DIM, _COLOR_AND_CORE_DIM),
+    **{
+        name: slice(sl.start + _COLOR_AND_CORE_DIM, sl.stop + _COLOR_AND_CORE_DIM)
+        for name, sl in CLEAN_CANONICAL_NO_HIST_FS.feature_groups.items()
+    },
+}
+CLEAN_HOG_COLOR_CORE_CANONICAL_DIM: int = _COLOR_AND_CORE_DIM + len(CLEAN_CANONICAL_NO_HIST_FS)
+
 # Color hist + canonical inner HOG + digit features (no 8,100-dim outer HOG).
 INNER_HOG_HIST_CANONICAL_FS = FeatureSet(
     FeatureConfig(
@@ -243,6 +256,8 @@ def get_feature_blocks(feature: str) -> list[tuple[str, slice]] | None:
         return list(HOG_COLOR_CANONICAL_GROUPS.items())
     if feature == "clean_hog_color_canonical":
         return list(CLEAN_HOG_COLOR_CANONICAL_GROUPS.items())
+    if feature == "clean_hog_color_core_canonical":
+        return list(CLEAN_HOG_COLOR_CORE_CANONICAL_GROUPS.items())
     if feature in ("hog_hist", "hog_hist_clean"):
         if _DEFAULT_FS is None:
             _DEFAULT_FS = FeatureSet(DEFAULT_CONFIG)
@@ -344,6 +359,18 @@ def clean_hog_color_canonical(bgr: np.ndarray) -> np.ndarray:
         preprocess_pipeline(restored, restore_defects=False)
     )
     return np.concatenate([color, shape]).astype(np.float32)
+
+
+def clean_hog_color_core_canonical(bgr: np.ndarray) -> np.ndarray:
+    """Unenhanced spatial color + post-preprocess core-vs-ring color + cleaned canonical HOG/digit."""
+    if _is_blank(bgr):
+        return np.zeros(CLEAN_HOG_COLOR_CORE_CANONICAL_DIM, dtype=np.float32)
+    restored = restore_acquisition_defects(to_bgr_uint8(bgr))
+    color = spatial_color_features(restored)
+    cleaned = preprocess_pipeline(restored, restore_defects=False)
+    core_color = core_ring_color_features(cleaned)
+    shape = CLEAN_CANONICAL_NO_HIST_FS.extract_features(cleaned)
+    return np.concatenate([color, core_color, shape]).astype(np.float32)
 
 
 def clean_hog_hist_canonical(bgr: np.ndarray) -> np.ndarray:

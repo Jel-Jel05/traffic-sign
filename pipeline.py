@@ -17,9 +17,11 @@ from sklearn.svm import SVC, LinearSVC
 from threadpoolctl import threadpool_limits
 from feature_extraction.canonical_features import (
     CLEAN_HOG_COLOR_CANONICAL_GROUPS,
+    CLEAN_HOG_COLOR_CORE_CANONICAL_GROUPS,
     HOG_COLOR_CANONICAL_GROUPS,
     canonical_only,
     clean_hog_color_canonical,
+    clean_hog_color_core_canonical,
     clean_hog_hist_canonical,
     clean_plus_all3,
     clean_plus_digit_hog,
@@ -79,6 +81,7 @@ FEATURES = {
     "hog_hist_canonical": hog_hist_canonical,
     "hog_color_canonical": hog_color_canonical,
     "clean_hog_color_canonical": clean_hog_color_canonical,
+    "clean_hog_color_core_canonical": clean_hog_color_core_canonical,
     "cropped_hog_hist_canonical": cropped_hog_hist_canonical,
     "masked_hog_hist_canonical": masked_hog_hist_canonical,
     "clean_hog_hist_canonical": clean_hog_hist_canonical,
@@ -95,6 +98,7 @@ SLOW_FEATURES = {
     "hog_hist_canonical",
     "hog_color_canonical",
     "clean_hog_color_canonical",
+    "clean_hog_color_core_canonical",
     "cropped_hog_hist_canonical",
     "masked_hog_hist_canonical",
     "clean_hog_hist_canonical",
@@ -108,6 +112,7 @@ DEFAULT_FEATURE = "hog_hist_clean"
 # Default per-group weights for block-balanced scaling.
 DEFAULT_BLOCK_WEIGHTS = {
     "color": 0.35,
+    "core_color": 0.20,
     "hist": 0.35,
     "hog": 1.0,
     "inner_hog": 0.73,
@@ -117,6 +122,7 @@ DEFAULT_BLOCK_WEIGHTS = {
 FEATURE_GROUPS = {
     "hog_color_canonical": HOG_COLOR_CANONICAL_GROUPS,
     "clean_hog_color_canonical": CLEAN_HOG_COLOR_CANONICAL_GROUPS,
+    "clean_hog_color_core_canonical": CLEAN_HOG_COLOR_CORE_CANONICAL_GROUPS,
 }
 
 
