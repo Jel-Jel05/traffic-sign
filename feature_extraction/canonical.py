@@ -169,6 +169,43 @@ def _clean_components(mask: np.ndarray, min_area: int) -> np.ndarray:
     return cleaned
 
 
+def _cleanup_enabled(cfg: CanonicalConfig) -> bool:
+    return cfg.inner_mask_ratio > 0.0 or cfg.drop_border_components
+
+
+def _circular_interior_mask(size: int, ratio: float) -> np.ndarray:
+    yy, xx = np.ogrid[:size, :size]
+    center = (size - 1) / 2.0
+    radius = float(ratio) * (size / 2.0)
+    return (((yy - center) ** 2 + (xx - center) ** 2) <= radius ** 2).astype(np.uint8)
+
+
+def _drop_border_components(ink: np.ndarray, boundary_mask: np.ndarray, min_area: int) -> np.ndarray:
+    """Drop connected components touching the outer boundary of ``boundary_mask``."""
+    mask_u8 = (boundary_mask > 0).astype(np.uint8)
+    eroded = cv2.erode(
+        mask_u8,
+        np.ones((3, 3), dtype=np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    boundary = (mask_u8 > 0) & (eroded == 0)
+    if not np.any(boundary):
+        return ink
+
+    _, labels = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
+    touching = np.unique(labels[boundary])
+    touching = touching[touching != 0]
+    if touching.size == 0:
+        return ink
+
+    cleaned = ink.copy()
+    cleaned[np.isin(labels, touching)] = 0
+    if int(cleaned.sum()) < min_area:
+        return ink
+    return cleaned
+
+
 def _binarize_inner(inner_gray: np.ndarray, inner_mask: np.ndarray, cfg: CanonicalConfig) -> np.ndarray:
     gray = np.asarray(inner_gray, dtype=np.uint8)
     include = inner_mask > 0
@@ -256,6 +293,18 @@ def _split_left_digit(ink: np.ndarray, cfg: CanonicalConfig) -> np.ndarray:
     if h == 0 or w == 0:
         return np.zeros((cfg.left_digit_size, cfg.left_digit_size), dtype=np.uint8)
 
+    if _cleanup_enabled(cfg) and w > 1.15 * h and w >= 4:
+        tight_cols = tight.sum(axis=0)
+        s_left = max(1, int(0.25 * w))
+        s_right = min(w - 1, int(0.75 * w))
+        if s_right > s_left:
+            split_x = s_left + int(np.argmin(tight_cols[s_left:s_right + 1]))
+            candidate = tight[:, :split_x + 1]
+            cys, cxs = np.nonzero(candidate)
+            if len(cxs) > 0:
+                tight = candidate[int(cys.min()):int(cys.max()) + 1, int(cxs.min()):int(cxs.max()) + 1]
+                h, w = tight.shape
+
     pad = max(0.0, float(cfg.digit_padding))
     target = cfg.left_digit_size
     usable = max(1.0, target * (1.0 - 2.0 * pad))
@@ -322,7 +371,24 @@ def normalize_sign(raw_bgr: np.ndarray, seg_result, cfg: CanonicalConfig | None 
             inner_mask = cv2.resize(inner_mask_warped[y0:y1 + 1, x0:x1 + 1], (cfg.inner_size, cfg.inner_size), interpolation=cv2.INTER_NEAREST)
             inner_mask = (inner_mask > 0).astype(np.uint8)
 
-    inner_binary = _binarize_inner(inner_patch, inner_mask, cfg)
+    orig_inner_mask = inner_mask.copy()
+    if cfg.inner_mask_ratio > 0.0:
+        circle = _circular_interior_mask(cfg.inner_size, cfg.inner_mask_ratio)
+        inner_mask = (inner_mask & circle).astype(np.uint8)
+
+    if _cleanup_enabled(cfg):
+        bin_mask = orig_inner_mask if cfg.drop_border_components else inner_mask
+        inner_binary = _binarize_inner(inner_patch, bin_mask, cfg)
+        min_area = max(1, int(cfg.min_ink_component_area))
+        if cfg.drop_border_components:
+            inner_binary = _drop_border_components(inner_binary, orig_inner_mask, min_area)
+        if cfg.inner_mask_ratio > 0.0:
+            inner_binary = (inner_binary & inner_mask).astype(np.uint8)
+        inner_binary = cv2.morphologyEx(inner_binary, cv2.MORPH_CLOSE, np.ones((2, 2), dtype=np.uint8))
+        inner_binary = _clean_components(inner_binary, min_area)
+    else:
+        inner_binary = _binarize_inner(inner_patch, inner_mask, cfg)
+
     left_digit = _split_left_digit(inner_binary, cfg)
 
     return CanonicalResult(

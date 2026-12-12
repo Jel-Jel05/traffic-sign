@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-VALID = {"0", "1", "2", "3", "4"}
+VALID = {"0", "1", "2", "3", "4", "5", "6"}
 
 
 def run_predict(input_dir, out_csv, model=None):
@@ -45,7 +45,7 @@ def validate(csv_path, input_dir):
         problems.append(f"file names differ from the .png files (missing {missing}, extra {extra})")
     bad = [r for r in body if len(r) == 2 and r[1] not in VALID]
     if bad:
-        problems.append(f"{len(bad)} rows have a class outside 0-4, e.g. {bad[:3]}")
+        problems.append(f"{len(bad)} rows have a class outside 0-6, e.g. {bad[:3]}")
     return problems
 
 def score(csv_path, labels_csv):

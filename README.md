@@ -4,6 +4,7 @@ Cairo University, Computer Engineering, Image Processing course project (F2026).
 We classify traffic-sign images into 5 classes using only classical techniques
 (no deep learning, no pretrained networks). Our code is run by an autograder on a hidden
 test set and ranked by **weighted F1** against the other teams.
+- Project report: https://docs.google.com/document/d/1eyyV7Ujxs62ER43Fm-XWQoCXojpOgt6-7CCuk3Xjeh0
 
 | Label | Class |
 |---|---|
@@ -13,32 +14,37 @@ test set and ranked by **weighted F1** against the other teams.
 | 3 | Priority at Intersection |
 | 4 | Go Straight |
 
-## 1. Status (22 Nov 2026)
+## 1. Status (10 Dec 2026 — Phase 1 Final Model)
 
 | Part | State |
 |---|---|
-| Preprocessing, features | Working (team's best: CLAHE + bilateral, colour histogram + HOG, 8148 dims) |
-| Segmentation | Implemented, but not used in the pipeline: no gain in the team's experiments |
-| Training and evaluation | Working: grouped 5-fold CV, per-class metrics, experiment log |
-| Best model so far | Logistic regression, pooled weighted F1 **0.972** (gradient boosting: 0.972) |
-| `predict.py`, `check_submission.py`, `tests/` | **Planned**, not written yet |
-| Dry run (Phase 0) | 26 Nov, 11:59 PM |
+| Preprocessing, augmentation | Working: gated native-res restoration (`acquisition_restoration.py`: impulse median + rain-streak inpaint + channel-cast fix) + overlay/shadow cleanup (`preprocess_pipeline`, scipy odd-DCT fix) + `2×` multi-defect harsh augmentation (`augment.py`) |
+| Features | Working: `clean_hog_color_canonical` (**13,074 dims** = unenhanced 168-dim spatial HSV/LAB color + 8,100 global HOG + 4,356 clean inner HOG + 126 skeleton digit + 324 `left_digit_hog`) |
+| Best model (`models/model.joblib`) | **`M3h_v2` (`5.4 MB`, retrained end-to-end with acquisition restoration)**: `BlockNormalizer(block_safe_std)` + `HierarchicalClassifier` (`C=0.0001`, `stage2_C=0.005`, `stage2_equalize=False`) — 5-fold track CV **0.9912 ± 0.0041** (Class-0 F1 **0.8983**, S20 recall **86.2%**), `Test_filtered` **0.9973 (6 errs)**, `Test_augmented` **0.9852 (33 errs)**, All-29 OOD/Stress **0.9311**, **all 13,200 unseen tests pooled W-F1 = 0.9536 (S20 recall 70.7%)** |
+| `predict.py`, `check_submission.py` | Working and verified deterministic (`RESULT: PASS`) |
+| Phase 1 submission | 10 Dec, 11:59 PM |
 
-Details and the full list of experiments, including wrong hypotheses, are in
-[reports/MODEL_FINDINGS.md](reports/MODEL_FINDINGS.md) and
+Full story, experiment findings, overfitting audit, and prediction guide are in
+[reports/FINAL_MODEL_FINDINGS.md](reports/FINAL_MODEL_FINDINGS.md),
+[reports/MODEL_FINDINGS.md](reports/MODEL_FINDINGS.md), and
 [reports/EXPERIMENTS.md](reports/EXPERIMENTS.md).
 
 ## 2. The pipeline
 
 ```
 image (.png)
-  │  preprocessing/   resize to 128x128, CLAHE, bilateral filter      (E030)
+  │  spatial_color_features(raw)     168 dims (unenhanced HSV/LAB/red-blue chromaticity)
+  │  preprocessing/                  overlay & shadow cleanup -> 128x128 canonical sign
   ▼
-clean image
-  │  feature_extraction/   colour histogram (48) + HOG (8100)
+clean_hog_color_canonical (13,074 dims)
+  │  global HOG (8100) + clean inner HOG (4356) + skeleton digit (126) + left_digit_hog (324)
   ▼
-feature vector (8148 numbers)
-  │  pipeline.py      StandardScaler -> [optional PCA] -> classifier
+BlockNormalizer(block_safe_std, min_scale=0.05, clip=8.0)
+  │  balanced per-block scaling so HOG cannot drown out color or digit features
+  ▼
+HierarchicalClassifier (stage2_equalize=False)
+  │  Stage 1 (4-class coarse SoftVote: LR C=0.0001 + Block-PCA HGB) -> Speed Limit vs 2/3/4
+  │  Stage 2 (0 vs 1 specialist SoftVote: LR C=0.005 + Block-PCA HGB) -> 20 vs 30
   ▼
 class label 0-4  ->  predictions.csv  (file_name,class)
 ```
@@ -122,14 +128,35 @@ The data is imbalanced (about 10.6 : 1). Models use balanced class weights.
 
 ## 7. Workflow
 
+### Running prediction (uses committed `models/model.joblib`)
+
+`models/model.joblib` stores both the trained pipeline and its feature key (`clean_hog_color_canonical`), so `predict.py` automatically runs the exact matching preprocessing and feature extractor:
+
+```bash
+python predict.py --input-dir path/to/images --output-csv predictions.csv
+python check_submission.py --input-dir path/to/images             # verifies format + determinism (RESULT: PASS)
+```
+
+For local testing against another saved `.joblib` or a labeled holdout set:
+```bash
+python predict.py --input-dir DIR --output-csv out.csv --model path/to/model.joblib
+python check_submission.py --input-dir DIR --labels path/to/labels.csv --model path/to/model.joblib
+```
+
+### Training & reproducing the winning model (`M3h`)
+
 ```bash
 python make_folds.py --data data                 # once; commit folds.json
-python train.py --data data --model lr           # 5-fold CV report + logs a row
-python train.py --data data --model hgb --note "gradient boosting"
-python train.py --data data --model lr --set C=10      # override a classifier parameter
-python train.py --data data --model lr --final         # fit on ALL data, save the model
-python predict.py --input-dir DIR --output-csv predictions.csv    # (planned)
-python check_submission.py --input-dir DIR                         # (planned)
+python train.py --data data \
+  --feature clean_hog_color_canonical \
+  --model hierarchical \
+  --scaler block_safe_std \
+  --augment 2 --augment-classes 0,1,2,3,4 \
+  --set "scale__weights={'color': 0.35, 'hog': 1.0, 'inner_hog': 0.73, 'digit': 1.0, 'left_digit_hog': 1.0}" \
+  --set stage2_equalize=False \
+  --set C=0.0001 \
+  --set stage2_C=0.005 \
+  --final                                        # omit --final to run 5-fold CV + log to EXPERIMENTS.md
 ```
 
 ### `train.py` options
@@ -137,11 +164,14 @@ python check_submission.py --input-dir DIR                         # (planned)
 | Option | Meaning |
 |---|---|
 | `--data` | Training folder (required) |
-| `--feature` | Feature set from `FEATURES` in `pipeline.py` (default `hog_hist`) |
-| `--model` | `linsvc`, `svm`, `rf`, `knn`, `hgb`, `lr` |
-| `--pca` | Keep this fraction of variance, e.g. `0.95` (default: no PCA) |
-| `--set KEY=VALUE` | Override a classifier parameter; repeatable |
-| `--final` | Fit on all data and save `models/model.joblib` instead of validating |
+| `--feature` | Feature set from `FEATURES` in `pipeline.py` (winning: `clean_hog_color_canonical`) |
+| `--model` | `linsvc`, `svm`, `rf`, `knn`, `hgb`, `lr`, `lda`, `lr_svm`, `soft_vote`, `hierarchical` |
+| `--scaler` | `standard`, `safe_std`, `block_l2`, `block_safe_std` |
+| `--pca` | Variance fraction `(0, 1)` or integer components (default: no PCA) |
+| `--augment N` | Add `N` multi-defect augmented copies per image of `--augment-classes` |
+| `--augment-classes` | Comma-separated classes to augment (e.g. `0,1,2,3,4`) |
+| `--set KEY=VALUE` | Override a pipeline or classifier parameter (`clf__` added if no `__`); repeatable |
+| `--final` | Fit on all data and save `models/model.joblib` (or `--out PATH`) instead of validating |
 | `--refresh` | Recompute features instead of using `.cache/` |
 | `--note` | Free text saved in the experiment log |
 | `--no-log` | Do not write to the experiment log |
@@ -167,19 +197,16 @@ python check_submission.py --input-dir DIR                         # (planned)
 
 ## 9. Results so far
 
-Pooled out-of-fold weighted F1, 5-fold grouped CV:
+5-fold track-grouped CV + independent 13,200-image test/OOD evaluation (full breakdown in [reports/FINAL_MODEL_FINDINGS.md](reports/FINAL_MODEL_FINDINGS.md)):
 
-| Model | PCA | Pooled F1 | Speed 20 recall |
-|---|---|---|---|
-| Logistic regression | no | **0.9723** | 0.70 |
-| Gradient boosting | no | 0.9720 | 0.70 |
-| RBF-SVM | 0.95 | 0.9671 | 0.47 |
-| Linear SVM (team notebook setup) | no | 0.9627 | 0.48 |
-| Random forest | no | 0.9575 | 0.44 |
-| kNN | no | 0.9223 | 0.17 |
-
-Main limit: Speed 20 is confused with Speed 30 (only 7 physical signs of class 0, and the digit
-is a small detail). Classifier tuning is saturated; further gains must come from features and data.
+| Model | 5-Fold `OOF_Real` | 5-Fold `OOF_Aug` | `Test_filtered` | `Test_augmented` | All-29 OOD/Stress | Speed-20 Recall | Size |
+|---|---|---|---|---|---|---|---|
+| Baseline `lr` (`hog_hist`, 0×) | `0.9721` | — | — | — | — | `0.70` | — |
+| `M1`: `lr_svm` (`hog_color_canonical`, 2×) | `0.9893` | `0.8361` | **`0.9978`** | `0.9860` | `0.9196` | `0.76` | `34.8 MB` |
+| `M2a`: `lr_svm` (`clean_hog_color`, `d=0,ldh=.3`, 2×) | `0.9888` | `0.8362` | `0.9969` | **`0.9874`** | `0.9212` | `0.77` | `33.2 MB` |
+| `M3b`: `hierarchical` (`Std`, `C=.1/1`, 2×) | `0.9894` | `0.8270` | `0.9947` | `0.9783` | `0.9177` | `0.85` | `9.4 MB` |
+| `M3h` (pre-v2 preproc) | `0.9907` | `0.8518` | **`0.9978`** | `0.9844` | `0.9273` | `0.86` | `5.4 MB` |
+| **`M3h_v2` (FINAL, retrained + restoration)** | **`0.9912`** | **`0.8597`** | `0.9973` | **`0.9852`** | **`0.9311`** *(13,200 pooled: **0.9536**)* | **`0.86`** *(13,200 S20-R: **70.7%**)* | **`5.4 MB`** |
 
 ## 10. Autograder contract (from the project brief)
 
