@@ -4,6 +4,7 @@ Cairo University, Computer Engineering, Image Processing course project (F2026).
 We classify traffic-sign images into 5 classes using only classical techniques
 (no deep learning, no pretrained networks). Our code is run by an autograder on a hidden
 test set and ranked by **weighted F1** against the other teams.
+- Project report: https://docs.google.com/document/d/1eyyV7Ujxs62ER43Fm-XWQoCXojpOgt6-7CCuk3Xjeh0
 
 | Label | Class |
 |---|---|
