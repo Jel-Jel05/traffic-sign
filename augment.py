@@ -20,28 +20,32 @@ import numpy as np
 
 # Cross-category defect probabilities (sampled without repeating categories in mixtures).
 DEFECT_PROBS = {
-    "salt_pepper": 0.14,
-    "sq_white_glare": 0.14,
-    "black_boxes": 0.15,
-    "hard_rotate": 0.14,
+    "hard_rotate": 0.11,
+    "loose_bg": 0.09,
     "hard_blur": 0.14,
-    "gauss_noise": 0.11,
-    "smooth_glare": 0.09,
     "pixelate_jpeg": 0.09,
+    "black_boxes": 0.15,
+    "sq_white_glare": 0.11,
+    "smooth_glare": 0.08,
+    "thick_rain_snow": 0.09,
+    "gauss_noise": 0.08,
+    "salt_pepper": 0.06,
 }
 
-# Mixture depth: 40% single strong defect, 42% pair, 18% triple across distinct categories.
+# Mixture depth: 35% single strong defect, 43% pair, 22% triple across distinct categories.
 MIXTURE_COUNTS = (1, 2, 3)
-MIXTURE_PROBS = (0.40, 0.42, 0.18)
+MIXTURE_PROBS = (0.35, 0.43, 0.22)
 
 # Categories prevent redundant stacking (e.g. two blurs or two noises on the same copy).
 DEFECT_CATEGORY = {
     "hard_rotate": "geom",
+    "loose_bg": "geom",
     "hard_blur": "blur",
     "pixelate_jpeg": "blur",
     "black_boxes": "occl",
     "sq_white_glare": "glare",
     "smooth_glare": "glare",
+    "thick_rain_snow": "weather",
     "salt_pepper": "noise",
     "gauss_noise": "noise",
 }
@@ -79,9 +83,9 @@ def _photometric(img, rng, mean_luma):
         beta = float(rng.uniform(-0.12, 0.03))
         gamma = float(rng.uniform(0.95, 1.45))
     else:
-        alpha = float(rng.uniform(0.68, 1.32))
+        alpha = float(rng.uniform(0.45 if mean_luma >= 90 else 0.65, 1.32))
         beta = float(rng.uniform(-0.10, 0.10))
-        gamma = float(rng.uniform(0.70, 1.40))
+        gamma = float(rng.uniform(0.70, 1.45))
     f = np.clip(f * alpha + beta, 0.0, 1.0) ** gamma
     gains = rng.uniform(0.88, 1.12, size=(1, 1, 3)).astype(np.float32)
     f = np.clip(f * gains, 0.0, 1.0)
@@ -97,12 +101,12 @@ def _photometric(img, rng, mean_luma):
 
 
 def _hard_rotate(img, rng, scale_strength=1.0, **_):
-    """Strong rotation (+-12..25 deg), zoom-out/in, shift, and optional mild perspective."""
+    """Strong rotation (+-10..32 deg), zoom-out/in, shift, and perspective tilt."""
     h, w = img.shape[:2]
     sign = -1.0 if rng.random() < 0.5 else 1.0
-    ang = sign * float(rng.uniform(10.0, 24.0)) * scale_strength
-    zoom = float(rng.uniform(0.72, 1.14))
-    shift = 0.11 * scale_strength
+    ang = sign * float(rng.uniform(10.0, 32.0)) * scale_strength
+    zoom = float(rng.uniform(0.68, 1.14))
+    shift = 0.12 * scale_strength
     m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, zoom)
     m[0, 2] += float(rng.uniform(-shift, shift)) * w
     m[1, 2] += float(rng.uniform(-shift, shift)) * h
@@ -115,9 +119,9 @@ def _hard_rotate(img, rng, scale_strength=1.0, **_):
         out = cv2.warpAffine(
             img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
         )
-    # Optional mild perspective tilt (off-angle camera).
-    if rng.random() < 0.40:
-        j = 0.07 * scale_strength
+    # Perspective tilt (off-angle camera).
+    if rng.random() < 0.50:
+        j = 0.13 * scale_strength
         src = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
         dst = src + np.column_stack([
             rng.uniform(-j, j, 4) * w,
@@ -128,13 +132,34 @@ def _hard_rotate(img, rng, scale_strength=1.0, **_):
     return out
 
 
+def _loose_bg(img, rng, scale_strength=1.0, **_):
+    """Simulate loose detector crops (18-38% blurred background border around the sign)."""
+    h, w = img.shape[:2]
+    pad_frac = float(rng.uniform(0.18, 0.38)) * scale_strength
+    ph = max(2, int(round(h * pad_frac)))
+    pw = max(2, int(round(w * pad_frac)))
+    H, W = h + 2 * ph, w + 2 * pw
+    # Textured natural-like sky/road/foliage background (avoid pure flat constant).
+    base_col = rng.integers(25, 200, size=(1, 1, 3), dtype=np.int16)
+    noise = rng.integers(-45, 46, size=(H, W, 3), dtype=np.int16)
+    bg = np.clip(base_col + noise, 0, 255).astype(np.uint8)
+    bg = cv2.GaussianBlur(bg, (9, 9), 0)
+    # Slight off-center placement inside the padded frame.
+    dy = int(rng.integers(-max(1, ph // 2), max(2, ph // 2 + 1)))
+    dx = int(rng.integers(-max(1, pw // 2), max(2, pw // 2 + 1)))
+    y0 = max(0, min(H - h, ph + dy))
+    x0 = max(0, min(W - w, pw + dx))
+    bg[y0:y0 + h, x0:x0 + w] = img
+    return cv2.resize(bg, (w, h), interpolation=cv2.INTER_AREA)
+
+
 def _hard_blur(img, rng, scale_strength=1.0, **_):
     """Heavy Gaussian, directional motion, or box/defocus blur scaled to resolution."""
     side = min(img.shape[:2])
     mode = int(rng.integers(0, 3))
     if mode == 0:
-        hi = (1.15 if side < 40 else (1.75 if side < 55 else 2.4)) * scale_strength
-        lo = min(0.70, hi * 0.6)
+        hi = (1.35 if side < 40 else (2.00 if side < 55 else 2.60)) * scale_strength
+        lo = min(0.85, hi * 0.55)
         sigma = float(rng.uniform(lo, max(lo + 0.1, hi)))
         return cv2.GaussianBlur(img, (0, 0), sigmaX=sigma, sigmaY=sigma)
     if mode == 1:
@@ -181,7 +206,7 @@ def _gauss_noise(img, rng, scale_strength=1.0, **_):
         damp *= 0.70
     if side < 42:
         damp *= 0.78
-    sigma = float(rng.uniform(12.0, 28.0)) * scale_strength * damp
+    sigma = float(rng.uniform(14.0, 38.0)) * scale_strength * damp
     # Mix correlated luminance grain (70%) + independent RGB chroma noise (30%) so digits remain readable.
     h, w = img.shape[:2]
     luma_n = rng.normal(0.0, sigma * 0.84, (h, w, 1)).astype(np.float32)
@@ -285,11 +310,49 @@ def _black_boxes(img, rng, scale_strength=1.0, centre_used=None, **_):
     if not np.any(mask):
         return img
     acc_centre |= mask
-    color = int(rng.integers(0, 40))
+    # 70% dark/black occluder, 30% colored/foliage/pole opaque occluder.
+    if rng.random() < 0.70:
+        c = int(rng.integers(0, 42))
+        col = (c, c, c)
+    elif rng.random() < 0.50:
+        # Greenish foliage occluder (BGR).
+        col = (int(rng.integers(15, 65)), int(rng.integers(75, 165)), int(rng.integers(20, 80)))
+    else:
+        col = tuple(int(v) for v in rng.integers(30, 235, 3))
     alpha = float(rng.uniform(0.88, 1.0))
     layer = img.copy()
-    layer[mask > 0] = (color, color, color)
+    layer[mask > 0] = col
     return cv2.addWeighted(layer, alpha, img, 1.0 - alpha, 0.0)
+
+
+def _thick_rain_snow(img, rng, scale_strength=1.0, **_):
+    """Thick 2-3px diagonal white rain streaks or dense snow + atmospheric fog haze."""
+    h, w = img.shape[:2]
+    side = min(h, w)
+    if rng.random() < 0.65:
+        out = img.copy()
+        n_lines = max(5, int(round(rng.integers(8, 17) * scale_strength)))
+        thick = 1 if side < 36 else (2 if side < 72 else int(rng.choice([2, 3])))
+        slant = int(rng.integers(-7, 8))
+        val = int(rng.integers(205, 250))
+        for _ in range(n_lines):
+            x0 = int(rng.integers(0, w))
+            y0 = int(rng.integers(0, h))
+            dy = int(rng.integers(max(4, h // 7), max(6, h // 3)))
+            dx = slant + int(rng.integers(-2, 3))
+            cv2.line(out, (x0, y0), (x0 + dx, y0 + dy), (val, val, val), thickness=thick, lineType=cv2.LINE_AA)
+        return out
+    # Snow + light fog haze
+    a = float(rng.uniform(0.18, 0.36)) * scale_strength
+    if float(img.mean()) > BRIGHT:
+        a *= 0.55
+    f = img.astype(np.float32) * (1.0 - a) + 235.0 * a
+    n_flakes = max(10, min(60, (h * w) // 160))
+    for _ in range(n_flakes):
+        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+        r = max(1, int(rng.integers(1, max(2, side // 22))))
+        cv2.circle(f, (cx, cy), r, (245, 245, 245), -1)
+    return np.clip(f, 0, 255).astype(np.uint8)
 
 
 def _smooth_glare(img, rng, scale_strength=1.0, **_):
@@ -341,19 +404,23 @@ DEFECTS = {
     "sq_white_glare": _sq_white_glare,
     "black_boxes": _black_boxes,
     "hard_rotate": _hard_rotate,
+    "loose_bg": _loose_bg,
     "hard_blur": _hard_blur,
     "gauss_noise": _gauss_noise,
     "smooth_glare": _smooth_glare,
+    "thick_rain_snow": _thick_rain_snow,
     "pixelate_jpeg": _pixelate_jpeg,
 }
 
-# Physical order: geometry -> blur -> occlusions/glare -> sensor noise -> compression.
+# Physical order: geometry -> blur -> occlusions/glare/weather -> sensor noise -> compression.
 APPLY_ORDER = (
     "hard_rotate",
+    "loose_bg",
     "hard_blur",
     "black_boxes",
     "sq_white_glare",
     "smooth_glare",
+    "thick_rain_snow",
     "gauss_noise",
     "salt_pepper",
     "pixelate_jpeg",
@@ -382,7 +449,8 @@ def augment_with_info(img_bgr, rng):
 
     # Apply in realistic imaging order (geometry first, noise/compression last).
     ordered = [d for d in APPLY_ORDER if d in chosen]
-    out = img_bgr if "hard_rotate" in ordered else _light_geometry(img_bgr, rng)
+    has_geom = ("hard_rotate" in ordered) or ("loose_bg" in ordered)
+    out = img_bgr if has_geom else _light_geometry(img_bgr, rng)
     out = _photometric(out, rng, mean_luma=float(img_bgr.mean()))
 
     # Gently temper individual severity when stacking 3 defects, and share center-digit budget

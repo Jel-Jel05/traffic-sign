@@ -112,7 +112,7 @@ if __name__ == "__main__":
     ap.add_argument("--feature", default=P.DEFAULT_FEATURE, choices=list(P.FEATURES))
     ap.add_argument("--model", default="svm",
                     choices=["linsvc", "svm", "rf", "knn", "hgb", "lr", "lda", "lr_svm",
-                             "soft_vote", "hierarchical"])
+                             "soft_vote", "hierarchical", "multi_family"])
     ap.add_argument("--pca", type=float, default=None, help="variance fraction (0,1) or integer components")
     ap.add_argument("--scaler", default="standard",
                     choices=["standard", "safe_std", "block_l2", "block_safe_std"],

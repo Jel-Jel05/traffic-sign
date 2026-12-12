@@ -472,6 +472,168 @@ class HierarchicalClassifier(ClassifierMixin, BaseEstimator):
         return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
 
 
+def _sharpen_proba(probs, temperature):
+    """Apply temperature scaling to class probabilities (T=1.0 is identity)."""
+    t = float(temperature)
+    if abs(t - 1.0) < 1e-6:
+        return probs
+    lp = np.log(np.clip(probs, 1e-7, 1.0)) / t
+    lp -= lp.max(axis=1, keepdims=True)
+    exp_p = np.exp(lp)
+    return exp_p / np.maximum(exp_p.sum(axis=1, keepdims=True), 1e-12)
+
+
+class MultiFamilyEnsemble(ClassifierMixin, BaseEstimator):
+    """Four-family classical ensemble sharing one outer scaler and one PCA(400) basis:
+      1) HierarchicalClassifier (SoftVote L2-LR + Block-PCA HGB + Stage-2 digit specialist)
+      2) Flat 5-class full-dim L2-LogisticRegression on shape+color projection (digit downweighted)
+      3) Calibrated RBF-SVM on clean PCA(400) projection (unpolluted by binary digit noise)
+      4) Shrinkage-LDA on clean PCA(400) + lossless raw digit & left_digit_hog blocks
+    """
+
+    def __init__(
+        self,
+        blocks=None,
+        hier_C=0.0001,
+        stage2_C=0.005,
+        stage2_equalize=False,
+        lr_C=0.0001,
+        pca_components=400,
+        svm_C=5.0,
+        digit_scale=0.0,
+        ldh_scale=0.3,
+        w_hier=0.45,
+        w_lr=0.30,
+        w_svm=0.15,
+        w_lda=0.10,
+        lda_temp=2.0,
+        lda_balanced=True,
+        c0_boost=1.0,
+        max_iter=2000,
+        random_state=SEED,
+    ):
+        self.blocks = blocks
+        self.hier_C = hier_C
+        self.stage2_C = stage2_C
+        self.stage2_equalize = stage2_equalize
+        self.lr_C = lr_C
+        self.pca_components = pca_components
+        self.svm_C = svm_C
+        self.digit_scale = digit_scale
+        self.ldh_scale = ldh_scale
+        self.w_hier = w_hier
+        self.w_lr = w_lr
+        self.w_svm = w_svm
+        self.w_lda = w_lda
+        self.lda_temp = lda_temp
+        self.lda_balanced = lda_balanced
+        self.c0_boost = c0_boost
+        self.max_iter = max_iter
+        self.random_state = random_state
+
+    def _build_masks(self, n_features):
+        clean_mask = np.ones(n_features, dtype=np.float32)
+        lda_raw_slices = []
+        if self.blocks:
+            for name, sl in self.blocks:
+                if name == "digit":
+                    clean_mask[sl] = np.float32(self.digit_scale)
+                    lda_raw_slices.append(sl)
+                elif name == "left_digit_hog":
+                    clean_mask[sl] = np.float32(self.ldh_scale)
+                    lda_raw_slices.append(sl)
+        return clean_mask, lda_raw_slices
+
+    def _lda_input(self, P_clean, Z):
+        if not self.lda_raw_slices_:
+            return P_clean
+        raw_parts = [Z[:, sl] for sl in self.lda_raw_slices_]
+        return np.hstack([P_clean, *raw_parts]).astype(np.float32)
+
+    def fit(self, X, y):
+        Z = np.asarray(X, dtype=np.float32)
+        y = np.asarray(y)
+        self.classes_ = np.sort(np.unique(y))
+        self.clean_mask_, self.lda_raw_slices_ = self._build_masks(Z.shape[1])
+
+        self.hier_ = HierarchicalClassifier(
+            blocks=self.blocks,
+            C=self.hier_C,
+            stage2_C=self.stage2_C,
+            stage2_equalize=self.stage2_equalize,
+            max_iter=self.max_iter,
+            random_state=self.random_state,
+        ).fit(Z, y)
+
+        Z_clean = Z * self.clean_mask_[None, :]
+        self.flat_lr_ = LogisticRegression(
+            C=self.lr_C,
+            max_iter=self.max_iter,
+            class_weight="balanced",
+            random_state=self.random_state,
+        ).fit(Z_clean, y)
+
+        n_comp = min(int(self.pca_components), Z_clean.shape[0], Z_clean.shape[1])
+        self.pca_ = PCA(
+            n_components=n_comp,
+            svd_solver="randomized",
+            random_state=self.random_state,
+        ).fit(Z_clean)
+        self.pca_.components_ = self.pca_.components_.astype(np.float32)
+        self.pca_.mean_ = self.pca_.mean_.astype(np.float32)
+        P_clean = self.pca_.transform(Z_clean).astype(np.float32)
+        del Z_clean
+
+        self.svm_ = CalibratedClassifierCV(
+            SVC(
+                kernel="rbf",
+                C=self.svm_C,
+                gamma="scale",
+                class_weight="balanced",
+                random_state=self.random_state,
+            ),
+            cv=3,
+            method="sigmoid",
+            ensemble=False,
+        ).fit(P_clean, y)
+
+        X_lda = self._lda_input(P_clean, Z)
+        priors = [1.0 / len(self.classes_)] * len(self.classes_) if self.lda_balanced else None
+        self.lda_ = LinearDiscriminantAnalysis(
+            solver="lsqr", shrinkage="auto", priors=priors
+        ).fit(X_lda, y)
+        return self
+
+    def predict_proba(self, X):
+        Z = np.asarray(X, dtype=np.float32)
+        Z_clean = Z * self.clean_mask_[None, :]
+        P_clean = self.pca_.transform(Z_clean).astype(np.float32)
+        X_lda = self._lda_input(P_clean, Z)
+
+        p_hier = self.hier_.predict_proba(Z).astype(np.float64)
+        p_lr = self.flat_lr_.predict_proba(Z_clean).astype(np.float64)
+        p_svm = self.svm_.predict_proba(P_clean).astype(np.float64)
+        p_lda = _sharpen_proba(self.lda_.predict_proba(X_lda).astype(np.float64), self.lda_temp)
+
+        total = float(self.w_hier) + float(self.w_lr) + float(self.w_svm) + float(self.w_lda)
+        probs = (
+            float(self.w_hier) * p_hier
+            + float(self.w_lr) * p_lr
+            + float(self.w_svm) * p_svm
+            + float(self.w_lda) * p_lda
+        ) / max(total, 1e-12)
+
+        boost = float(self.c0_boost)
+        if abs(boost - 1.0) > 1e-6 and 0 in self.classes_:
+            c0_idx = int(np.where(self.classes_ == 0)[0][0])
+            probs[:, c0_idx] *= boost
+            probs /= np.maximum(probs.sum(axis=1, keepdims=True), 1e-12)
+        return probs
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
 # ------------ model ------------
 def build_model(kind="svm", pca=None, scaler="standard", feature=None):
     """scaler -> (optional BlockWeighter/PCA) -> classifier, as ONE sklearn Pipeline.
@@ -495,6 +657,7 @@ def build_model(kind="svm", pca=None, scaler="standard", feature=None):
         "lr_svm": lambda: LRSVMEnsemble(random_state=SEED),
         "soft_vote": lambda: SoftVoteClassifier(blocks=blocks),
         "hierarchical": lambda: HierarchicalClassifier(blocks=blocks),
+        "multi_family": lambda: MultiFamilyEnsemble(blocks=blocks, random_state=SEED),
     }
     if kind not in clfs:
         raise ValueError(f"unknown model {kind!r}; choose from {list(clfs)}")
