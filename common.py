@@ -14,6 +14,8 @@ CLASS_NAMES = {
     2: "No Heavy Trucks",
     3: "Priority at Intersection",
     4: "Go Straight",
+    5: "Stop",                  # Phase 2
+    6: "Uneven Road",           # Phase 2
 }
 SEED = 42
 
